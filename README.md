@@ -1,84 +1,116 @@
-# pesping
+# pesping v1.2.2
 
-**Concurrent IPv4 ICMP scanner and network upgrade monitor** · Version 1.1.0
+**Cross-platform ICMP/TCP network scanner and live upgrade monitor.** [Documentación en español](README.es.md).
 
-[Español](README.es.md) · [Publishing guide / Guía de publicación](PUBLISHING.md)
+Supports Windows, Linux, and macOS, Python 3.10+. A host list produces a **terminal table showing the host name, target, DNS-resolved address, and IP that actually replied**. A failed probe shows `-` in `REPLY IP`; it never falsely claims the resolved address answered.
 
-pesping checks single hosts, files of hosts, IPv4 CIDR subnets, and inclusive IP ranges. Use a one-time scan to see reachable addresses or continuous monitoring to track device outages and recoveries during network maintenance.
+## Install
 
-## Requirements
-- Python 3.10 or newer.
-- Windows, Linux, or macOS with the system `ping` command available.
-- Optional `colorama` for colored terminal output (installed automatically on Windows).
-
-## Installation
-After the package has been published to PyPI:
 ```powershell
-python -m pip install pesping
-pesping --help
-```
-From source before PyPI publication:
-```powershell
-git clone https://github.com/jpesqueda/pesping.git
-cd pesping
-python -m pip install -e .
+py -m pip install -e .
+# For Excel exports:
+py -m pip install -e ".[excel]"
 pesping --help
 ```
 
-## Target options
-Exactly one target source is required.
+After releasing to PyPI: `pip install 'pesping[excel]'`.
 
-| Argument | Meaning | Example |
-| --- | --- | --- |
-| `-ho`, `--host` | One IP address or hostname | `-ho 192.0.2.10` |
-| `-hf`, `--host_file` | UTF-8 host file | `-hf hosts.txt` |
-| `-r`, `--range` | Inclusive range, full or short form | `-r 192.0.2.100-200` |
-| `-s`, `--subnet` | IPv4 CIDR network | `-s 198.51.100.0/26` |
+## Host file
 
-Both `-r 192.0.2.100-192.0.2.200` and `-r 192.0.2.100-200` select 101 IPs. To cross an octet boundary, use the full ending IP. CIDR enumeration excludes network/broadcast for ordinary subnets, while /31 and /32 follow Python's `ipaddress.hosts()` behavior.
-
-## Examples
-```powershell
-pesping -ho 192.0.2.10
-pesping -hf hosts.txt --show down
-pesping -r 192.0.2.100-200 --show up
-pesping -r 192.0.2.100-192.0.2.200
-pesping -s 198.51.100.0/26 --workers 20
-pesping -s 192.0.2.0/24 --monitor --only-changes
-pesping -hf hosts.txt --monitor --interval 2 --fail-threshold 3 --recovery-threshold 2 --log upgrade.log --csv upgrade.csv
-pesping -hf hosts.txt --stop-when-all-up --only-changes
-```
-
-## Host file format
 ```text
-# One target per line, or optional friendly-name,address
+# Hostname or alias, IPv4 address
 switch01.example.test,192.0.2.10
 switch02.example.test,192.0.2.11
+router01.example.test
 192.0.2.12
 ```
-Blank lines and lines starting with `#` are ignored; duplicate addresses are skipped.
 
-## Monitoring behavior
-A target changes to DOWN after `--fail-threshold` consecutive failed ICMP probes (default 3); it changes to UP after `--recovery-threshold` consecutive replies (default 2). `--only-changes` suppresses cycle totals while retaining events. `--wait-for-up` exits once all targets reach UP. `--stop-when-all-up` exits after a DOWN event was observed and every target has recovered. Use Ctrl+C to stop and print a summary.
+The host file may contain resolvable DNS names alone or labeled addresses (`name,address`). **These are fictitious RFC 5737 and .test examples.** No credentials are required.
 
-`--show all|up|down` filters **one-time scan results only**. `--workers` controls concurrency (default 50), `--timeout` controls the probe timeout (default 1 second), `--interval` controls monitoring intervals (default 2 seconds), and `--max-hosts` limits scan size (default 4096). Run `pesping --help` for exact options.
+## Usage
 
-## Output
-- Single scans show each selected target and a summary with total/reachable/unreachable counts.
-- Monitoring logs state transitions, outage counts, accumulated downtime, and final per-device states.
-- `--log FILE` stores timestamped text events; `--csv FILE` writes timestamp, event, host, address, status, outage count, and downtime.
-
-## Important limitations
-A failed ICMP reply **does not prove** that a host is down: firewalls and rate limiting can block ping. An ICMP response **does not prove** that applications or routing protocols are healthy. Outages are estimates based on the monitoring process's probes, not precise device event times.
-
-All addresses and hostnames shown here are fictional documentation examples from RFC 5737 and the reserved `.test` domain. Only scan systems you are authorized to test. Runtime logs/CSVs may contain actual host information and should be protected.
-
-## Development
 ```powershell
-python -m pip install -e . pytest build twine
-python -m pytest -q
-python -m build
-python -m twine check dist/*
+pesping -ho 192.0.2.10
+pesping -hf hosts.txt
+pesping -hf hosts.txt --show up
+pesping -r 192.0.2.100-200
+pesping -r 192.0.2.100-192.0.2.200
+pesping -s 198.51.100.0/26
+pesping -sf networks.txt --exclude 192.0.2.1
+pesping -hf hosts.txt --monitor
+pesping -hf hosts.txt --watch --interval 3 --cycles 20
+pesping -hf hosts.txt --monitor --only-changes --stop-when-all-up
+pesping -hf hosts.txt --tcp 443
+pesping -ho 2001:db8::10 --ipv6
+pesping -hf hosts.txt --reverse-dns --json scan.json --excel scan.xlsx
+pesping -hf hosts.txt --monitor --json results.json --excel upgrade.xlsx --history history.csv --csv events.csv --log events.log
+pesping -sf networks.txt --show down --workers 20 --max-hosts 4096
 ```
 
-License: MIT. Maintainer: [jpesqueda](https://github.com/jpesqueda).
+`networks.txt` may mix IPv4/IPv6 CIDRs, IPv4 ranges, individual hosts, and comments; duplicates are removed. IPv4 subnet scanning excludes network/broadcast addresses for ordinary prefixes and supports `/31` and `/32` as special cases. IPv4 full and abbreviated ranges include both endpoints. Large scans need an explicit `--max-hosts` increase.
+
+## Table fields
+
+| Field | Meaning |
+|---|---|
+| HOST | Original hostname or friendly name |
+| TARGET | Supplied IP/hostname |
+| RESOLVED IP | IP selected after DNS resolution, even if the probe fails |
+| REPLY IP | The address probed **only when the probe succeeds**, otherwise `-` |
+| STATUS | UP, DOWN, or PENDING while monitoring initializes |
+| RTT ms | Last successful ICMP RTT, or TCP connection duration |
+| LOSS % | Percentage of probes without a success |
+| OUTAGES | Confirmed DOWN transitions |
+
+When a hostname resolves to several IPs, this version probes the first preferred address, normally IPv4 unless `--ipv6` is specified. **It does not enumerate all A/AAAA records.** With TCP checks, an accepted TCP connection counts as UP, not an ICMP reply.
+
+## Monitoring and statistics
+
+- Dashboard: `rich` refreshes an in-place table when monitoring. `--no-live` prints a table each cycle; `--only-changes` prints events only.
+- Reliability: default `--fail-threshold 3`, `--recovery-threshold 2`, `--interval 2`, `--timeout 1`, `--workers 50`.
+- Warnings: `--latency-warning 100` (milliseconds) and `--loss-warning 20` (percent) highlight rows in yellow. These do **not** change UP/DOWN states.
+- Statistics in JSON/Excel: minimum/average/maximum RTT, loss percentage, successful probe percentage, estimated availability percentage during the current monitoring run, outages, and elapsed downtime.
+- `--reverse-dns`: optional PTR lookup stored in reports (may add delay during startup).
+- Reports: `--json`, `--excel`, `--history` (append-only per-device CSV snapshots), `--csv` (event log), and `--log`.
+- Exit: Ctrl+C prints the last table and writes enabled reports. `--cycles N` limits monitored runs, and `--wait-for-up` / `--stop-when-all-up` retain original purposes.
+
+**Accuracy:** RTT is parsed from the operating system's localized ping output. On systems whose ping text differs, RTT may be `-` even if status is UP. Packet-loss and success percentages represent sampled probes, not an independent SLA measurement. Estimated availability is derived from confirmed state transitions during this one execution; it is **not** a contract-grade SLA and does not reconstruct outages between runs. A non-reply can mean a firewall blocks ICMP, not that a host is offline. Scan only authorized systems.
+
+## Development
+
+```powershell
+py -m pip install -e ".[excel]" pytest
+py -m pytest -q
+py -m pip install build twine
+py -m build
+py -m twine check dist/*
+```
+
+## Security
+
+No real production targets, usernames, or passwords are stored in source or examples. The reports generated at runtime may contain real user-supplied host names or addresses; protect them appropriately. MIT license.
+
+## Multi-packet scans and expected IP (v1.2.2)
+
+A one-time scan sends four probes per target by default. Use `-c 100` to send 100 probes **per target** and calculate sent, received, packet-loss percentage and average/min/max RTT of successful replies. All targets run concurrently across each round. `--probe-interval` controls the delay between rounds (default 0.2 seconds).
+
+```powershell
+pesping -hf hosts.txt -c 100
+pesping -ho 192.0.2.10 -c 100 --probe-interval 0.1
+pesping -s 198.51.100.0/26 -c 5 --show down
+```
+
+The terminal always prints TARGET (original input) and EXPECTED IP (DNS-resolved IP even when DOWN), plus REPLY IP (last successfully observed address, or `-` when none replied). If DNS fails, expected IP shows `-` and the original hostname remains in TARGET. For a finite scan, UP means at least one successful reply, while LOSS % reveals intermittent failure. For ongoing monitoring, use `--monitor --cycles N` rather than `-c`. An ICMP response confirms reachability only, not application health.
+
+## Default table and detailed output (v1.2.2)
+A one-time scan now sends **4 probes per target by default**. The default table displays only **HOST | IP | STATUS**; the IP column is the intended/last DNS-resolved destination even if no reply arrives. For unresolved names it shows `-`.
+
+```powershell
+pesping -hf hosts.txt                  # 4 probes, compact table
+pesping -hf hosts.txt --all            # RTT, packet loss, sent/received, reply IP
+pesping -hf hosts.txt -c 100 --all     # 100 probes per host
+pesping -hf hosts.txt --show up        # UP rows only
+pesping -hf hosts.txt --show all --all # all statuses and full columns
+```
+
+`--show all` means *all status rows*, while `--all` means *all columns*. In continuous monitor mode, `-c` is not used; each monitoring cycle probes once.
