@@ -158,3 +158,46 @@ def test_monitor_accepts_default_four_but_rejects_count():
     assert pesping.parse_args(['-ho', '192.0.2.10', '--monitor']).count == 4
     with pytest.raises(SystemExit):
         pesping.parse_args(['-ho', '192.0.2.10', '--monitor', '-c', '100'])
+
+
+def test_unreachable_icmp_errors_are_not_echo_replies():
+    assert not pesping.valid_echo_reply(
+        "Reply from 192.0.2.1: Destination host unreachable.", "192.0.2.10"
+    )
+    assert not pesping.valid_echo_reply(
+        "Respuesta desde 192.0.2.1: Host de destino inaccesible.", "192.0.2.10"
+    )
+    assert not pesping.valid_echo_reply(
+        "Reply from 192.0.2.11: bytes=32 time=1ms TTL=64", "192.0.2.10"
+    )
+    assert pesping.valid_echo_reply(
+        "Reply from 192.0.2.10: bytes=32 time<1ms TTL=64", "192.0.2.10"
+    )
+    assert pesping.valid_echo_reply(
+        "64 bytes from 192.0.2.10: icmp_seq=1 ttl=64 time=2.7 ms", "192.0.2.10"
+    )
+
+
+def test_windows_ping_returncode_zero_does_not_mean_up():
+    from types import SimpleNamespace
+    conf = pesping.parse_args(['-ho', '192.0.2.10'])
+    target = pesping.Target('SW-LAB', '192.0.2.10')
+    fake = SimpleNamespace(returncode=0, stdout="Reply from 192.0.2.1: Destination host unreachable.", stderr="")
+    with patch.object(pesping.platform, 'system', return_value='Windows'), patch.object(pesping.subprocess, 'run', return_value=fake):
+        observed = pesping.probe(target, conf)
+    assert observed.ok is False
+    assert observed.ip == '192.0.2.10'
+
+
+def test_one_reply_three_losses_is_degraded():
+    conf = pesping.parse_args(['-ho', '192.0.2.10', '--probe-interval', '0'])
+    target = pesping.Target('SW-LAB', '192.0.2.10')
+    reply = pesping.Probe(True, '192.0.2.10', 1)
+    failed = pesping.Probe(False, '192.0.2.10')
+    sequence = iter([reply, failed, failed, failed])
+    with patch.object(pesping, 'probe', side_effect=lambda *_: next(sequence)):
+        data, _ = pesping.run([target], conf)
+    assert data[0]['status'] == 'DEGRADED'
+    assert data[0]['sent'] == 4
+    assert data[0]['received'] == 1
+    assert data[0]['loss_pct'] == 75
