@@ -24,7 +24,7 @@ import sys
 import time
 from typing import Optional
 
-__version__ = '1.2.2'
+__version__ = '1.2.3'
 
 try:
     from rich.console import Console
@@ -173,6 +173,39 @@ def extract_rtt(output: str) -> Optional[float]:
     return None
 
 
+def valid_echo_reply(output: str, expected_ip: str) -> bool:
+    """Require an actual echo reply from the expected IP, not an ICMP error.
+
+    Windows ping can exit successfully even when an intermediary reports
+    'Destination host unreachable'. Never trust only the process exit code.
+    """
+    for line in output.splitlines():
+        line = line.strip()
+        lower = line.lower()
+        if any(term in lower for term in (
+            'unreachable', 'inaccessible', 'inaccesible', 'unreach',
+            'timed out', 'timeout', 'ttl expired', 'time exceeded',
+            'general failure', 'error general', 'error de transmisión',
+            'host de destino', 'red de destino',
+        )):
+            continue
+        # Validate the reply's source, not the address in a ping header.
+        windows_reply = re.search(r'^(?:reply from|respuesta desde)\\s+([^:\\s]+)', line, re.I)
+        unix_reply = re.search(r'\\bbytes from\\s+([^:\\s]+)', line, re.I)
+        match = windows_reply or unix_reply
+        if not match:
+            continue
+        source = match.group(1).rstrip(':')
+        try:
+            source_ip = ipaddress.ip_address(source.split('%', 1)[0])
+            target_ip = ipaddress.ip_address(expected_ip.split('%', 1)[0])
+        except ValueError:
+            continue
+        if source_ip == target_ip and re.search(r'\\b(?:time|tiempo|zeit|temps)\\s*[=<]\\s*[\\d.,]+\\s*ms\\b', line, re.I):
+            return True
+    return False
+
+
 def probe(target: Target, args: argparse.Namespace) -> Probe:
     """Return a structured probe with the resolved response IP and RTT."""
     service = f'TCP:{args.tcp}' if args.tcp else 'ICMP'
@@ -197,8 +230,11 @@ def probe(target: Target, args: argparse.Namespace) -> Probe:
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=args.timeout + 1.5)
         output = result.stdout + '\n' + result.stderr
-        return Probe(result.returncode == 0, ip, extract_rtt(output) if result.returncode == 0 else None,
-                     '' if result.returncode == 0 else 'No ICMP reply', service)
+        ok = result.returncode == 0 and valid_echo_reply(output, ip)
+        error = '' if ok else ('Destination host unreachable' if re.search(
+            r'(destination host unreachable|host de destino inaccesible|host de destino inalcanzable)', output, re.I
+        ) else 'No valid echo reply from target')
+        return Probe(ok, ip, extract_rtt(output) if ok else None, error, service)
     except (subprocess.TimeoutExpired, OSError) as e:
         return Probe(False, ip, error=f'Ping: {e}', service=service)
 
@@ -263,8 +299,11 @@ def _table_data(targets: list[Target], states: dict[str, Stats], args: argparse.
     for target in targets:
         stats = states[target.address]
         status = stats.state
-        if not monitor and args.show != 'all' and status.lower() != args.show:
-            continue
+        if not monitor and args.show != 'all':
+            if args.show == 'up' and status not in ('UP', 'DEGRADED'):
+                continue
+            if args.show == 'down' and status != 'DOWN':
+                continue
         expected = stats.last.ip if stats.last and stats.last.ip != '-' else '-'
         # Literal IP targets are known without DNS, even before any successful probe.
         if expected == '-':
@@ -339,7 +378,8 @@ def save_report(args: argparse.Namespace, data: list[dict], events: list[dict]) 
     """Write JSON/Excel reports on normal or interrupted completion."""
     payload = dict(version=__version__, generated=now_text(), devices=data, events=events,
                    summary=dict(total=len(data), up=sum(x['status'] == 'UP' for x in data),
-                                down=sum(x['status'] == 'DOWN' for x in data)))
+                                down=sum(x['status'] == 'DOWN' for x in data),
+                                degraded=sum(x['status'] == 'DEGRADED' for x in data)))
     if args.json:
         Path(args.json).parent.mkdir(parents=True, exist_ok=True)
         Path(args.json).write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding='utf-8')
@@ -442,7 +482,7 @@ def run(targets: list[Target], args: argparse.Namespace) -> tuple[list[dict], li
                             s.rtts.append(result.rtt_ms)
                     # Overall result: any reply counts as reachable, with packet
                     # loss separately capturing intermittent failures.
-                    s.state = 'UP' if s.received else 'DOWN'
+                    s.state = ('DOWN' if not s.received else 'UP' if s.received == s.sent else 'DEGRADED')
                 elif event:
                     if 'DOWN' in event: fail_seen = True
                     add_event(events, event, t, s, args)
@@ -467,7 +507,7 @@ def run(targets: list[Target], args: argparse.Namespace) -> tuple[list[dict], li
         elapsed = max(0.001, time.monotonic() - start)
         for entry in data:
             entry['estimated_availability_pct'] = round(max(0, 100 * (1 - entry['downtime_seconds'] / elapsed)), 2) if monitor else None
-        print(f'SUMMARY: {len(data)} targets | UP {sum(r["status"] == "UP" for r in data)} | DOWN {sum(r["status"] == "DOWN" for r in data)} | elapsed {format_duration(time.monotonic() - start)}')
+        print(f'SUMMARY: {len(data)} targets | UP {sum(r["status"] == "UP" for r in data)} | DEGRADED {sum(r["status"] == "DEGRADED" for r in data)} | DOWN {sum(r["status"] == "DOWN" for r in data)} | elapsed {format_duration(time.monotonic() - start)}')
         save_report(args, data, events)
     return data, events
 
