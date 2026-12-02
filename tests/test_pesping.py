@@ -157,4 +157,4 @@ def test_compact_table_down_shows_expected_ip():
 def test_monitor_accepts_default_four_but_rejects_count():
     assert pesping.parse_args(['-ho', '192.0.2.10', '--monitor']).count == 4
     with pytest.raises(SystemExit):
-        pesping.parse_args(['-ho', '192.0.2.10', '--monitor', '-c', '100')
+        pesping.parse_args(['-ho', '192.0.2.10', '--monitor', '-c', '100'])
