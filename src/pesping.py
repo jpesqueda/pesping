@@ -1,585 +1,544 @@
 #!/usr/bin/env python3
+"""pesping: cross-platform concurrent ICMP/TCP availability scanner.
 
-"""PESPING - Concurrent IPv4 scanner and ICMP upgrade monitor.
-
-Version: 1.1.0
-Python: 3.10+
-Platforms: Windows, Linux, and macOS (system ping command required)
-
-Overview:
-    Perform a single ICMP scan or continuously monitor hosts during network
-    maintenance. Targets may be supplied as one host, a host file, an inclusive
-    IPv4 range, or an IPv4 CIDR subnet. Network probes execute concurrently.
-
-Dependencies:
-    Python standard library; optional `colorama` for terminal colors.
-    Install the optional dependency with: pip install colorama
-
-Example commands (documentation-only addresses from RFC 5737):
-    python pesping.py -ho 192.0.2.10
-    python pesping.py -hf hosts.txt --monitor --only-changes
-    python pesping.py -r 192.0.2.100-192.0.2.200
-    python pesping.py -r 192.0.2.100-200 --show up
-    python pesping.py -s 192.0.2.0/24 --show down
-    python pesping.py -s 198.51.100.0/26 --monitor --workers 20
-
-Example hosts.txt:
-    # Name,IP address (all fictional)
-    switch01.example.test,192.0.2.10
-    switch02.example.test,192.0.2.11
-
-Operational notes:
-    * ICMP success means the target answered ping, not that applications or
-      routing protocols have recovered.
-    * ICMP failure does not prove that a device is offline; firewalls may
-      block or rate-limit echo requests.
-    * --max-hosts prevents accidental oversized scans by default.
-    * --show filters single-scan output, not continuous monitoring events.
-    * Monitoring timestamps and downtime are local process observations.
-    * Run scans only on systems and networks you are authorized to test.
-
-Security and privacy:
-    All examples use reserved documentation IPv4 ranges (RFC 5737) and
-    fictional .test domain names. No production IPs or user credentials
-    are embedded in this file. Logs and CSVs contain actual target data
-    supplied at runtime; handle generated outputs accordingly.
+No credentials, real infrastructure IPs, or secrets are embedded. Examples use
+RFC 5737 documentation addresses and fictional .test hostnames.
 """
+from __future__ import annotations
 
 import argparse
-import concurrent.futures
+import concurrent.futures as futures
 import csv
-import datetime as dt
+from dataclasses import dataclass, field, asdict
+from datetime import datetime, timezone
 import ipaddress
+import json
 import math
 import os
+from pathlib import Path
 import platform
+import re
+import socket
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
+from typing import Optional
 
-__version__ = "1.1.0"
+__version__ = '1.2.2'
 
 try:
-    from colorama import Fore, Style, init
-    init(autoreset=True)
-    GREEN, RED, CYAN, YELLOW, RESET = Fore.GREEN, Fore.RED, Fore.CYAN, Fore.YELLOW, Style.RESET_ALL
+    from rich.console import Console
+    from rich.table import Table
+    from rich.live import Live
 except ImportError:
-    GREEN = RED = CYAN = YELLOW = RESET = ""
+    Console = Table = Live = None
 
 
 @dataclass
-# Persistent monitoring state for each host.
-class DeviceState:
-    """Per-target state used for debounced UP/DOWN detection and downtime."""
-    state: str = "UNKNOWN"
-    fail_streak: int = 0
-    success_streak: int = 0
-    first_failure: float | None = None
-    first_recovery: float | None = None
-    down_since: float | None = None
+class Probe:
+    """A single ICMP or TCP probe result; rtt_ms is None on a failure."""
+    ok: bool
+    ip: str = '-'
+    rtt_ms: Optional[float] = None
+    error: str = ''
+    service: str = 'ICMP'
+    timestamp: str = field(default_factory=lambda: datetime.now().astimezone().isoformat(timespec='seconds'))
+
+
+@dataclass
+class Target:
+    name: str
+    address: str
+
+
+@dataclass
+class Stats:
+    """Rolling counters, transition state, and measured downtime per target."""
+    state: str = 'PENDING'
+    sent: int = 0
+    received: int = 0
+    rtts: list[float] = field(default_factory=list)
+    failures: int = 0
+    successes: int = 0
+    down_start: Optional[float] = None
+    first_failure: Optional[float] = None
+    first_success: Optional[float] = None
     outages: int = 0
-    total_downtime: float = 0.0
+    downtime_s: float = 0.0
+    last: Optional[Probe] = None
+    reverse_name: str = '-'
+    last_reply_ip: str = '-'  # Preserve last verified reply across later lost packets.
+
+    def loss_pct(self) -> float:
+        return 100 * (self.sent - self.received) / self.sent if self.sent else 0.0
+
+    def downtime(self, now: Optional[float] = None) -> float:
+        return self.downtime_s + (max(0.0, (now or time.monotonic()) - self.down_start) if self.down_start is not None else 0.0)
+
+    def rtt_avg(self) -> Optional[float]:
+        return sum(self.rtts) / len(self.rtts) if self.rtts else None
 
 
-# ============================================================================
-# TIME FORMATTING AND EXPORT HELPERS
-# ============================================================================
-def timestamp():
-    """Return the current local time formatted for a console event."""
-    return dt.datetime.now().strftime("%H:%M:%S")
+def now_text() -> str:
+    return datetime.now().astimezone().isoformat(timespec='seconds')
 
 
-def full_timestamp():
-    """Return the current local date and time for exported event records."""
-    return dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
-
-def format_duration(seconds):
-    """Format a nonnegative elapsed duration as HH:MM:SS."""
-    h, rem = divmod(max(0, int(seconds)), 3600)
-    m, s = divmod(rem, 60)
-    return f"{h:02}:{m:02}:{s:02}"
-
-
-def write_log(filename, message):
-    """Append a timestamped event to the optional plain-text log file."""
-    if filename:
-        with open(filename, "a", encoding="utf-8") as f:
-            f.write(f"[{full_timestamp()}] {message}\n")
-
-
-def write_csv_event(filename, event, host, status, downtime=0, outages=0):
-    """Append one lifecycle event to CSV, writing column headers as needed."""
-    if not filename:
-        return
-
-    new_file = not os.path.exists(filename) or os.path.getsize(filename) == 0
-    fields = ["timestamp", "event", "host", "address", "status", "outages", "downtime_seconds", "downtime"]
-
-    with open(filename, "a", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=fields)
-        if new_file:
-            writer.writeheader()
-        writer.writerow({
-            "timestamp": full_timestamp(),
-            "event": event,
-            "host": host["name"],
-            "address": host["address"],
-            "status": status,
-            "outages": outages,
-            "downtime_seconds": round(downtime, 2),
-            "downtime": format_duration(downtime),
-        })
-
-
-# ============================================================================
-# TARGET FILE AND IP EXPANSION
-# ============================================================================
-def load_hosts(filename):
-    """Load named or unnamed targets, skipping comments and duplicate addresses."""
-    hosts, seen = [], set()
-
-    try:
-        with open(filename, encoding="utf-8") as f:
-            for number, raw in enumerate(f, 1):
-                line = raw.strip()
-                if not line or line.startswith("#"):
-                    continue
-
-                if "," in line:
-                    name, address = [x.strip() for x in line.split(",", 1)]
-                else:
-                    name = address = line
-
-                if not name or not address:
-                    print(f"{YELLOW}WARNING:{RESET} Invalid line {number}: {line}")
-                    continue
-                if address in seen:
-                    continue
-
-                seen.add(address)
-                hosts.append({"name": name, "address": address})
-
-    except FileNotFoundError:
-        sys.exit(f"ERROR: Host file '{filename}' was not found.")
-    except OSError as exc:
-        sys.exit(f"ERROR: Unable to read '{filename}': {exc}")
-
-    if not hosts:
-        sys.exit("ERROR: No valid hosts were found.")
-
-    return hosts
-
-
-
-def parse_range(spec):
-    """Expand inclusive IPv4 ranges.
-
-    Full endpoints may span subnet boundaries. A numeric-only end uses the
-    first three octets of the start address; descending ranges are rejected.
-    Returns integer addresses suitable for lazy iteration.
-    """
-    parts = spec.split("-")
+def parse_range(spec: str) -> tuple[int, int]:
+    """Return inclusive IPv4 endpoints; accept A.B.C.100-200 shorthand."""
+    parts = [x.strip() for x in spec.split('-')]
     if len(parts) != 2 or not all(parts):
-        raise ValueError("Range must be START-IP-END-IP or START-IP-LAST-OCTET")
-    start_text, end_text = (part.strip() for part in parts)
-    try:
-        start = ipaddress.IPv4Address(start_text)
-        if "." in end_text:
-            end = ipaddress.IPv4Address(end_text)
-        else:
-            if not end_text.isdecimal() or not 0 <= int(end_text) <= 255:
-                raise ValueError("Abbreviated range end must be an octet from 0 to 255")
-            end = ipaddress.IPv4Address(".".join(start_text.split(".")[:3]) + "." + str(int(end_text)))
-    except ipaddress.AddressValueError as exc:
-        raise ValueError(str(exc)) from exc
+        raise ValueError('Range must be START-IP-END-IP or START-IP-LAST-OCTET')
+    start = ipaddress.IPv4Address(parts[0])
+    if '.' not in parts[1]:
+        if not parts[1].isdecimal() or not 0 <= int(parts[1]) <= 255:
+            raise ValueError('Last octet must be from 0 to 255')
+        end_str = '.'.join(parts[0].split('.')[:3]) + '.' + str(int(parts[1]))
+    else:
+        end_str = parts[1]
+    end = ipaddress.IPv4Address(end_str)
     if int(end) < int(start):
-        raise ValueError("Range end must be greater than or equal to its start")
+        raise ValueError('Range end must not precede start')
     return int(start), int(end)
 
 
-def load_targets(args, parser):
-    """Resolve CLI target selection into host dictionaries.
+def expand_line(spec: str, max_hosts: int) -> list[Target]:
+    """Expand one CIDR/range/host token, respecting the safety cap."""
+    if '-' in spec and re.match(r'^\d{1,3}(?:\.\d{1,3}){3}\s*-', spec):
+        start, end = parse_range(spec)
+        count = end - start + 1
+        if count > max_hosts:
+            raise ValueError(f'Range contains {count:,} addresses (limit {max_hosts:,})')
+        return [Target(str(ipaddress.IPv4Address(i)), str(ipaddress.IPv4Address(i))) for i in range(start, end + 1)]
+    if '/' in spec:
+        network = ipaddress.ip_network(spec, strict=False)
+        count = network.num_addresses if network.prefixlen >= network.max_prefixlen - 1 else network.num_addresses - 2
+        if count > max_hosts:
+            raise ValueError(f'Subnet contains {count:,} addresses (limit {max_hosts:,})')
+        return [Target(str(ip), str(ip)) for ip in network.hosts()]
+    return [Target(spec, spec)]
 
-    CIDR scans use network.hosts(), excluding network/broadcast on typical
-    subnets but retaining addresses on /31 and /32. IPv4 range boundaries
-    are inclusive. Enforce max-hosts before expansion where possible.
-    """
-    if args.host_file:
-        hosts = load_hosts(args.host_file)
-    elif args.host:
-        hosts = [{"name": args.host, "address": args.host}]
-    else:
+
+def load_targets(args: argparse.Namespace) -> list[Target]:
+    """Read host inputs, accept optional friendly labels, deduplicate, exclude."""
+    specs: list[str] = []
+    if args.host: specs.append(args.host)
+    if args.range: specs.append(args.range)
+    if args.subnet: specs.append(args.subnet)
+    if args.host_file or args.subnet_file:
+        for path in [x for x in (args.host_file, args.subnet_file) if x]:
+            with open(path, encoding='utf-8-sig') as f:
+                specs.extend(line.strip() for line in f if line.strip() and not line.lstrip().startswith('#'))
+    exclude: set[str] = set()
+    for raw in args.exclude or []:
+        for part in raw.split(','):
+            for entry in expand_line(part.strip(), args.max_hosts):
+                exclude.add(entry.address)
+    targets: list[Target] = []
+    seen: set[str] = set()
+    for spec in specs:
+        # A CSV line can be a labeled target: DEVICE,192.0.2.10
+        if ',' in spec and not any(c in spec for c in ('/', '-')):
+            label, addr = [s.strip() for s in spec.split(',', 1)]
+            entries = [Target(label, addr)]
+        else:
+            entries = expand_line(spec, args.max_hosts)
+        for target in entries:
+            if target.address not in exclude and target.address not in seen:
+                seen.add(target.address)
+                targets.append(target)
+                if len(targets) > args.max_hosts:
+                    raise ValueError(f'Target count exceeds --max-hosts {args.max_hosts}')
+    if not targets:
+        raise ValueError('No valid targets remain after filtering')
+    return targets
+
+
+def resolve_ip(address: str, ipv6: bool = False) -> str:
+    """Resolve the concrete IPv4/IPv6 address used for the probe."""
+    family = socket.AF_INET6 if ipv6 else socket.AF_UNSPEC
+    candidates = socket.getaddrinfo(address, None, family, socket.SOCK_STREAM)
+    if not candidates:
+        raise OSError('DNS produced no address')
+    preferred = next((x for x in candidates if x[0] == (socket.AF_INET6 if ipv6 else socket.AF_INET)), candidates[0])
+    return preferred[4][0]
+
+
+def extract_rtt(output: str) -> Optional[float]:
+    """Parse individual ICMP RTT in EN and common localized ping outputs."""
+    # Windows: time<1ms, tiempo=4ms, time=12.3 ms; Unix: time=5.23 ms.
+    match = re.search(r'\b(?:time|tiempo|zeit|temps)\s*([=<])\s*([\d.,]+)\s*ms\b', output, re.I)
+    if match:
+        value = float(match.group(2).replace(',', '.'))
+        return value if match.group(1) == '=' else max(0.0, value / 2)
+    return None
+
+
+def probe(target: Target, args: argparse.Namespace) -> Probe:
+    """Return a structured probe with the resolved response IP and RTT."""
+    service = f'TCP:{args.tcp}' if args.tcp else 'ICMP'
+    try:
+        ip = resolve_ip(target.address, args.ipv6)
+    except (socket.gaierror, OSError) as e:
+        return Probe(False, error=f'DNS: {e}', service=service)
+    if args.tcp:
+        started = time.monotonic()
         try:
-            if args.subnet:
-                network = ipaddress.IPv4Network(args.subnet, strict=False)
-                count = network.num_addresses if network.prefixlen >= 31 else network.num_addresses - 2
-                if count > args.max_hosts:
-                    parser.error(f"Subnet has {count:,} target IPs; --max-hosts is {args.max_hosts:,}. Increase --max-hosts intentionally to proceed.")
-                addresses = (str(ip) for ip in network.hosts())
-            else:
-                start, end = parse_range(args.range)
-                count = end - start + 1
-                if count > args.max_hosts:
-                    parser.error(f"Range has {count:,} target IPs; --max-hosts is {args.max_hosts:,}.")
-                addresses = (str(ipaddress.IPv4Address(i)) for i in range(start, end + 1))
-            hosts = [{"name": address, "address": address} for address in addresses]
-        except (ValueError, ipaddress.NetmaskValueError) as exc:
-            parser.error(str(exc))
-    if len(hosts) > args.max_hosts:
-        parser.error(f"Host file has {len(hosts):,} targets; increase --max-hosts (currently {args.max_hosts:,}).")
-    return hosts
-
-
-# ============================================================================
-# CROSS-PLATFORM ICMP PROBING
-# ============================================================================
-def ping_host(host, timeout=1):
-    """Send one ICMP echo request using the host operating system ping command."""
-    address = host["address"]
+            with socket.create_connection((ip, args.tcp), timeout=args.timeout):
+                return Probe(True, ip, round((time.monotonic() - started) * 1000, 2), service=service)
+        except OSError as e:
+            return Probe(False, ip, error=f'TCP: {e}', service=service)
     system = platform.system().lower()
-
-    if system == "windows":
-        cmd = ["ping", "-n", "1", "-w", str(int(timeout * 1000)), address]
-    elif system == "darwin":
-        cmd = ["ping", "-c", "1", "-W", str(int(timeout * 1000)), address]
+    if system == 'windows':
+        cmd = ['ping', '-6' if ':' in ip else '-4', '-n', '1', '-w', str(max(1, int(args.timeout * 1000))), ip]
+    elif system == 'darwin':
+        cmd = ['ping6' if ':' in ip else 'ping', '-c', '1', '-W', str(max(1, int(args.timeout * 1000))), ip]
     else:
-        cmd = ["ping", "-c", "1", "-W", str(max(1, math.ceil(timeout))), address]
-
+        cmd = ['ping', '-6' if ':' in ip else '-4', '-n', '-c', '1', '-W', str(max(1, math.ceil(args.timeout))), ip]
     try:
-        result = subprocess.run(
-            cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout + 1
-        )
-        return result.returncode == 0
-    except (subprocess.TimeoutExpired, OSError):
-        return False
+        result = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=args.timeout + 1.5)
+        output = result.stdout + '\n' + result.stderr
+        return Probe(result.returncode == 0, ip, extract_rtt(output) if result.returncode == 0 else None,
+                     '' if result.returncode == 0 else 'No ICMP reply', service)
+    except (subprocess.TimeoutExpired, OSError) as e:
+        return Probe(False, ip, error=f'Ping: {e}', service=service)
 
 
-def ping_all(hosts, timeout, workers):
-    """Probe targets concurrently and map each address to its response status."""
-    results = {}
-    max_workers = min(workers, max(1, len(hosts)))
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
-        futures = {pool.submit(ping_host, host, timeout): host for host in hosts}
-        for future in concurrent.futures.as_completed(futures):
-            host = futures[future]
-            try:
-                results[host["address"]] = future.result()
-            except Exception:
-                results[host["address"]] = False
-
-    return results
+def run_cycle(targets: list[Target], args: argparse.Namespace) -> dict[str, Probe]:
+    """Bound the worker pool; preserve the original host ordering."""
+    with futures.ThreadPoolExecutor(max_workers=min(args.workers, len(targets))) as pool:
+        values = list(pool.map(lambda target: probe(target, args), targets))
+    return {target.address: result for target, result in zip(targets, values)}
 
 
-# ============================================================================
-# STATE TRANSITIONS AND EVENT REPORTING
-# ============================================================================
-def emit_event(event, host, state, log_file=None, csv_file=None, downtime=0):
-    """Print a state transition and optionally persist it to text/CSV logs."""
-    name, address = host["name"], host["address"]
-
-    if event in ("UP", "INITIAL_UP"):
-        print(
-            f"[{timestamp()}] {GREEN}UP{RESET}     {name:<30}"
-            + (f" downtime {YELLOW}{format_duration(downtime)}{RESET}" if event == "UP" else "")
-        )
-        status = "UP"
+def update(stats: Stats, result: Probe, args: argparse.Namespace, at: Optional[float] = None) -> Optional[str]:
+    """Apply consecutive-failure/recovery thresholds; return transition event."""
+    at = time.monotonic() if at is None else at
+    stats.sent += 1
+    stats.last = result
+    if result.ok:
+        stats.last_reply_ip = result.ip
+        stats.received += 1
+        if result.rtt_ms is not None: stats.rtts.append(result.rtt_ms)
+        stats.failures = 0
+        stats.first_failure = None
+        if stats.state != 'UP':
+            if stats.successes == 0: stats.first_success = at
+            stats.successes += 1
+            if stats.successes >= args.recovery_threshold:
+                previous = stats.state
+                if previous == 'DOWN' and stats.down_start is not None:
+                    stats.downtime_s += max(0, (stats.first_success or at) - stats.down_start)
+                    stats.down_start = None
+                stats.state = 'UP'
+                stats.successes = 0
+                return 'RECOVERED' if previous == 'DOWN' else 'INITIAL_UP'
+        else: stats.successes = 0
     else:
-        print(f"[{timestamp()}] {RED}DOWN{RESET}   {name}")
-        status = "DOWN"
-
-    log_msg = f"{event} {name} ({address})"
-    if event == "UP":
-        log_msg += f" downtime {format_duration(downtime)}"
-
-    write_log(log_file, log_msg)
-    write_csv_event(csv_file, event, host, status, downtime, state.outages)
-
-
-def process_result(host, alive, state, fail_threshold, recovery_threshold, log_file, csv_file):
-    """Update hysteresis counters and state; return True on confirmed DOWN."""
-    now = time.time()
-
-    if alive:
-        state.fail_streak = 0
-        state.first_failure = None
-
-        if state.state in ("UNKNOWN", "DOWN"):
-            if state.success_streak == 0:
-                state.first_recovery = now
-            state.success_streak += 1
-
-            if state.success_streak >= recovery_threshold:
-                recovery_time = state.first_recovery or now
-
-                if state.state == "DOWN":
-                    downtime = recovery_time - (state.down_since or recovery_time)
-                    state.total_downtime += downtime
-                    state.state = "UP"
-                    state.success_streak = 0
-                    state.first_recovery = None
-                    state.down_since = None
-                    emit_event("UP", host, state, log_file, csv_file, downtime)
-                else:
-                    state.state = "UP"
-                    state.success_streak = 0
-                    state.first_recovery = None
-                    emit_event("INITIAL_UP", host, state, log_file, csv_file)
-
-        else:
-            state.success_streak = 0
-            state.first_recovery = None
-
-        return False
-
-    state.success_streak = 0
-    state.first_recovery = None
-
-    if state.state in ("UNKNOWN", "UP"):
-        if state.fail_streak == 0:
-            state.first_failure = now
-        state.fail_streak += 1
-
-        if state.fail_streak >= fail_threshold:
-            was_up = state.state == "UP"
-            state.state = "DOWN"
-            state.down_since = state.first_failure or now
-            state.fail_streak = 0
-            state.first_failure = None
-            state.outages += 1
-            emit_event("DOWN" if was_up else "INITIAL_DOWN", host, state, log_file, csv_file)
-            return True
-
-    else:
-        state.fail_streak = 0
-        state.first_failure = None
-
-    return False
+        stats.successes = 0
+        stats.first_success = None
+        if stats.state != 'DOWN':
+            if stats.failures == 0: stats.first_failure = at
+            stats.failures += 1
+            if stats.failures >= args.fail_threshold:
+                previous = stats.state
+                stats.down_start = stats.first_failure if stats.first_failure is not None else at
+                stats.state = 'DOWN'
+                stats.outages += 1
+                stats.failures = 0
+                return 'DOWN' if previous == 'UP' else 'INITIAL_DOWN'
+        else: stats.failures = 0
+    return None
 
 
-# ============================================================================
-# MONITORING STATUS AND SUMMARY
-# ============================================================================
-def get_counts(states):
-    """Count UP, DOWN, and UNKNOWN host states for the current monitoring cycle."""
-    values = [s.state for s in states.values()]
-    return values.count("UP"), values.count("DOWN"), values.count("UNKNOWN")
+def _table_data(targets: list[Target], states: dict[str, Stats], args: argparse.Namespace, monitor: bool):
+    """Build display cells; default output is HOST, IP, STATUS only.
 
-
-def all_up(states):
-    """Return True only when every tracked target has reached UP state."""
-    return all(s.state == "UP" for s in states.values())
-
-
-def show_summary(hosts, states, start_time):
-    """Print final host states, outage counts, downtime, and elapsed time."""
-    now = time.time()
-    print("\n" + "=" * 92)
-    print("UPGRADE MONITOR SUMMARY")
-    print("=" * 92)
-    print(f"{'DEVICE':<30}{'STATUS':<12}{'OUTAGES':<12}{'TOTAL DOWNTIME':<18}ADDRESS")
-    print("-" * 92)
-
-    longest_host, longest_time = None, -1
-    for host in hosts:
-        state = states[host["address"]]
-        total = state.total_downtime
-        if state.state == "DOWN" and state.down_since:
-            total += now - state.down_since
-
-        if total > longest_time:
-            longest_host, longest_time = host["name"], total
-
-        color = GREEN if state.state == "UP" else RED if state.state == "DOWN" else YELLOW
-        print(
-            f"{host['name']:<30}{color}{state.state:<12}{RESET}"
-            f"{state.outages:<12}{format_duration(total):<18}{host['address']}"
-        )
-
-    up, down, unknown = get_counts(states)
-    print("-" * 92)
-    print(f"Devices         : {len(hosts)}")
-    print(f"UP              : {GREEN}{up}{RESET}")
-    print(f"DOWN            : {RED}{down}{RESET}")
-    if unknown:
-        print(f"UNKNOWN         : {YELLOW}{unknown}{RESET}")
-    print(f"Monitoring time : {format_duration(now - start_time)}")
-    if longest_host:
-        print(f"Longest outage  : {longest_host} - {format_duration(longest_time)}")
-    print("=" * 92)
-
-
-# ============================================================================
-# CONTINUOUS MONITORING LOOP
-# ============================================================================
-def monitor_hosts(args, hosts):
-    """Monitor targets until interrupted or an enabled exit condition is met."""
-    start_time = time.time()
-    states = {host["address"]: DeviceState() for host in hosts}
-    seen_down = False
-
-    print("\n" + "=" * 78)
-    print(f"{CYAN}PESPING Upgrade Monitor{RESET}")
-    print("=" * 78)
-    print(f"[{timestamp()}] Monitoring {len(hosts)} devices...")
-    print(f"Interval            : {args.interval}s")
-    print(f"Timeout             : {args.timeout}s")
-    print(f"Fail threshold      : {args.fail_threshold}")
-    print(f"Recovery threshold  : {args.recovery_threshold}")
-    if args.log:
-        print(f"Log                 : {args.log}")
-    if args.csv:
-        print(f"CSV                 : {args.csv}")
-    if args.only_changes:
-        print("Display             : changes only")
-    print("\nPress Ctrl+C to stop.")
-    print("=" * 78 + "\n")
-
-    write_log(
-        args.log,
-        f"MONITOR START devices={len(hosts)} interval={args.interval} timeout={args.timeout} "
-        f"fail_threshold={args.fail_threshold} recovery_threshold={args.recovery_threshold}",
-    )
-
-    try:
-        while True:
-            cycle_start = time.time()
-            results = ping_all(hosts, args.timeout, args.workers)
-
-            for host in hosts:
-                state = states[host["address"]]
-                if process_result(
-                    host, results.get(host["address"], False), state,
-                    args.fail_threshold, args.recovery_threshold, args.log, args.csv
-                ):
-                    seen_down = True
-
-            up, down, unknown = get_counts(states)
-
-            if not args.only_changes:
-                print(
-                    f"[{timestamp()}] {GREEN}UP {up}{RESET} | "
-                    f"{RED}DOWN {down}{RESET} | {YELLOW}PENDING {unknown}{RESET}"
-                )
-
-            if all_up(states):
-                if args.stop_when_all_up and seen_down:
-                    print(f"\n{GREEN}ALL DEVICES RECOVERED{RESET}")
-                    write_log(args.log, "ALL DEVICES RECOVERED")
-                    break
-                if args.wait_for_up and not args.stop_when_all_up:
-                    print(f"\n{GREEN}ALL DEVICES ARE UP{RESET}")
-                    write_log(args.log, "ALL DEVICES ARE UP")
-                    break
-
-            time.sleep(max(0, args.interval - (time.time() - cycle_start)))
-
-    except KeyboardInterrupt:
-        print(f"\n{YELLOW}Monitoring stopped by user.{RESET}")
-        write_log(args.log, "MONITOR STOPPED BY USER")
-    finally:
-        show_summary(hosts, states, start_time)
-        write_log(args.log, "MONITOR END")
-
-
-# ============================================================================
-# ONE-TIME SCAN MODE
-# ============================================================================
-def single_scan(args, hosts):
-    """Run one concurrent probe cycle, filter output, and print scan totals."""
-    start = time.monotonic()
-    results = ping_all(hosts, args.timeout, args.workers)
-    print()
-
-    for host in hosts:
-        alive = results.get(host["address"], False)
-        if args.show == "up" and not alive or args.show == "down" and alive:
+    IP is the attempted/resolved destination even if the probe failed.
+    Detailed mode retains separate target and actual reply address fields.
+    """
+    detailed = args.all_details
+    columns = (['HOST', 'TARGET', 'EXPECTED IP', 'REPLY IP', 'STATUS', 'SENT', 'RECV',
+                'RTT AVG', 'LOSS %', 'OUTAGES'] if detailed else ['HOST', 'IP', 'STATUS'])
+    data = []
+    for target in targets:
+        stats = states[target.address]
+        status = stats.state
+        if not monitor and args.show != 'all' and status.lower() != args.show:
             continue
-        if alive:
-            print(f"{GREEN}UP{RESET}     {host['name']:<30} {host['address']}")
-        else:
-            print(f"{RED}DOWN{RESET}   {host['name']:<30} {host['address']}")
+        expected = stats.last.ip if stats.last and stats.last.ip != '-' else '-'
+        # Literal IP targets are known without DNS, even before any successful probe.
+        if expected == '-':
+            try:
+                expected = str(ipaddress.ip_address(target.address))
+            except ValueError:
+                pass
+        shown_name = (stats.reverse_name if args.reverse_dns and target.name == target.address
+                      and stats.reverse_name != '-' else target.name)
+        color = 'green' if status == 'UP' else 'red' if status == 'DOWN' else 'yellow'
+        if stats.sent >= 2 and stats.loss_pct() >= args.loss_warning and status == 'UP':
+            color = 'yellow'
+        if stats.last and stats.last.rtt_ms is not None and stats.last.rtt_ms >= args.latency_warning and status == 'UP':
+            color = 'yellow'
+        values = ([shown_name, target.address, expected, stats.last_reply_ip, status,
+                   str(stats.sent), str(stats.received),
+                   f'{stats.rtt_avg():.2f}' if stats.rtt_avg() is not None else '-',
+                   f'{stats.loss_pct():.1f}', str(stats.outages)] if detailed
+                  else [shown_name, expected, status])
+        data.append((values, color))
+    return columns, data
 
-    up = sum(bool(results.get(host["address"], False)) for host in hosts)
-    down = len(hosts) - up
-    print("\n" + "=" * 78)
-    print("PING SCAN SUMMARY")
-    print("=" * 78)
-    print(f"Total IPs       : {len(hosts)}")
-    print(f"Reachable       : {GREEN}{up}{RESET}")
-    print(f"Unreachable     : {RED}{down}{RESET}")
-    print(f"Scan time       : {format_duration(time.monotonic() - start)}")
-    print("=" * 78)
+
+def display_rows(targets: list[Target], states: dict[str, Stats], args: argparse.Namespace, monitor: bool = False):
+    """Build Rich table, compact by default or verbose with --all."""
+    columns, data = _table_data(targets, states, args, monitor)
+    table = Table(title=f'pesping v{__version__} | {"NETWORK MONITOR" if monitor else "SCAN RESULTS"}', show_lines=False)
+    for column in columns:
+        table.add_column(column, justify='right' if column in ('SENT', 'RECV', 'RTT AVG', 'LOSS %', 'OUTAGES') else 'left', overflow='fold', no_wrap=True)
+    for values, color in data:
+        table.add_row(*(f'[{color}]{value}[/{color}]' if column == 'STATUS' else value
+                        for column, value in zip(columns, values)))
+    return table
 
 
-# ============================================================================
-# COMMAND-LINE INTERFACE
-# ============================================================================
+def format_duration(seconds: float) -> str:
+    duration = max(0, int(seconds))
+    return f'{duration // 3600:02}:{duration // 60 % 60:02}:{duration % 60:02}'
+
+
+def print_table(targets: list[Target], states: dict[str, Stats], args: argparse.Namespace, monitor=False) -> None:
+    """Print a compact or detailed table with a plain-text fallback."""
+    if Console:
+        Console().print(display_rows(targets, states, args, monitor))
+        return
+    columns, data = _table_data(targets, states, args, monitor)
+    widths = [max(len(col), *(len(vals[idx]) for vals, _ in data)) if data else len(col)
+              for idx, col in enumerate(columns)]
+    print('  '.join(col.ljust(widths[i]) for i, col in enumerate(columns)))
+    print('  '.join('-' * width for width in widths))
+    for values, _ in data:
+        print('  '.join(value.ljust(widths[i]) for i, value in enumerate(values)))
+
+
+def rows(targets: list[Target], states: dict[str, Stats]) -> list[dict]:
+    data = []
+    for target in targets:
+        s = states[target.address]
+        rtts = s.rtts
+        data.append(dict(host=target.name, target=target.address, resolved_ip=s.last.ip if s.last else '-',
+                         response_ip=s.last_reply_ip, reverse_dns=s.reverse_name,
+                         status=s.state, service=s.last.service if s.last else 'ICMP', sent=s.sent, received=s.received,
+                         loss_pct=round(s.loss_pct(), 2), min_rtt_ms=min(rtts) if rtts else None,
+                         avg_rtt_ms=round(s.rtt_avg(), 2) if rtts else None, max_rtt_ms=max(rtts) if rtts else None,
+                         outages=s.outages, downtime_seconds=round(s.downtime(), 2),
+                         ping_success_pct=round(100 * (s.received / s.sent), 2) if s.sent else None,
+                         last_error=s.last.error if s.last else ''))
+    return data
+
+
+def save_report(args: argparse.Namespace, data: list[dict], events: list[dict]) -> None:
+    """Write JSON/Excel reports on normal or interrupted completion."""
+    payload = dict(version=__version__, generated=now_text(), devices=data, events=events,
+                   summary=dict(total=len(data), up=sum(x['status'] == 'UP' for x in data),
+                                down=sum(x['status'] == 'DOWN' for x in data)))
+    if args.json:
+        Path(args.json).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.json).write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding='utf-8')
+    if args.history:
+        output = Path(args.history)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        first = not output.exists() or output.stat().st_size == 0
+        with output.open('a', encoding='utf-8', newline='') as f:
+            historical = [dict(timestamp=payload['generated'], **row) for row in data]
+            writer = csv.DictWriter(f, fieldnames=historical[0].keys())
+            if first: writer.writeheader()
+            writer.writerows(historical)
+    if args.excel:
+        try:
+            from openpyxl import Workbook
+            from openpyxl.styles import Font, PatternFill
+        except ImportError as exc:
+            raise RuntimeError('Excel export requires openpyxl: pip install pesping[excel]') from exc
+        wb = Workbook()
+        summary = wb.active
+        summary.title = 'Summary'
+        for record in [('PESPING MONITORING REPORT', ''), ('Generated', payload['generated']),
+                       ('Total devices', len(data)), ('UP', payload['summary']['up']), ('DOWN', payload['summary']['down'])]:
+            summary.append(record)
+        for sheet_name, records in [('Devices', data), ('Events', events), ('Statistics', [
+            {k: r[k] for k in ('host','resolved_ip','sent','received','loss_pct','min_rtt_ms','avg_rtt_ms','max_rtt_ms','ping_success_pct','estimated_availability_pct','outages','downtime_seconds')}
+            for r in data])]:
+            sheet = wb.create_sheet(sheet_name)
+            if records:
+                headings = list(records[0].keys())
+                sheet.append(headings)
+                for record in records:
+                    sheet.append([(chr(39) + v if isinstance(v, str) and v.startswith(('=', '+', '-', '@')) else v) for v in [record.get(k) for k in headings]])
+                sheet.freeze_panes = 'A2'
+                sheet.auto_filter.ref = sheet.dimensions
+                for cell in sheet[1]:
+                    cell.font = Font(color='FFFFFF', bold=True)
+                    cell.fill = PatternFill('solid', fgColor='17365D')
+                for col in sheet.columns:
+                    letter = col[0].column_letter
+                    sheet.column_dimensions[letter].width = min(36, max(12, max(len(str(c.value or '')) for c in list(col)[:250]) + 2))
+        path = Path(args.excel)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        wb.save(path)
+
+
+def add_event(events: list[dict], event: str, target: Target, s: Stats, args: argparse.Namespace):
+    record = dict(timestamp=now_text(), event=event, host=target.name, target=target.address,
+                  response_ip=s.last_reply_ip, status=s.state,
+                  outages=s.outages, downtime_seconds=round(s.downtime(), 2))
+    events.append(record)
+    if args.log:
+        with open(args.log, 'a', encoding='utf-8') as f:
+            f.write(f'{record["timestamp"]} {event} {target.name} ({target.address}) response={record["response_ip"]}\n')
+    if args.csv:
+        output = Path(args.csv)
+        new_file = not output.exists() or output.stat().st_size == 0
+        with output.open('a', newline='', encoding='utf-8') as f:
+            writer = csv.DictWriter(f, fieldnames=record.keys())
+            if new_file: writer.writeheader()
+            writer.writerow(record)
+
+
+def run(targets: list[Target], args: argparse.Namespace) -> tuple[list[dict], list[dict]]:
+    """Perform a one-time scan or a monitored sequence with optional Live UI."""
+    states = {t.address: Stats() for t in targets}
+    if args.reverse_dns:
+        with futures.ThreadPoolExecutor(max_workers=min(args.workers,len(targets))) as pool:
+            def reverse(target):
+                try:
+                    ip = resolve_ip(target.address, args.ipv6)
+                    return socket.gethostbyaddr(ip)[0]
+                except (OSError, socket.herror):
+                    return '-'
+            names = list(pool.map(reverse, targets))
+        for target, name in zip(targets, names): states[target.address].reverse_name = name
+    events: list[dict] = []
+    monitor = args.monitor or args.watch or args.wait_for_up or args.stop_when_all_up
+    fail_seen = False
+    start = time.monotonic()
+    console = Console() if Console else None
+    live = Live(display_rows(targets, states, args, True), console=console, refresh_per_second=2) if monitor and console and not args.only_changes and not args.no_live else None
+    try:
+        if live: live.start()
+        while True:
+            cycle_start = time.monotonic()
+            results = run_cycle(targets, args)
+            for t in targets:
+                s = states[t.address]
+                event = update(s, results[t.address], args, time.monotonic()) if monitor else None
+                if not monitor:
+                    # Count each attempt even when it fails or DNS cannot resolve.
+                    result = results[t.address]
+                    s.sent += 1
+                    s.received += int(result.ok)
+                    s.last = result
+                    if result.ok:
+                        s.last_reply_ip = result.ip
+                        if result.rtt_ms is not None:
+                            s.rtts.append(result.rtt_ms)
+                    # Overall result: any reply counts as reachable, with packet
+                    # loss separately capturing intermittent failures.
+                    s.state = 'UP' if s.received else 'DOWN'
+                elif event:
+                    if 'DOWN' in event: fail_seen = True
+                    add_event(events, event, t, s, args)
+                    if args.only_changes:
+                        print(f'[{now_text()}] {event:<13} {t.name:<28} target={t.address} response={results[t.address].ip}')
+            if not monitor:
+                if all(s.sent >= args.count for s in states.values()): break
+                time.sleep(args.probe_interval)
+                continue
+            if live: live.update(display_rows(targets, states, args, True))
+            elif not args.only_changes: print_table(targets, states, args, True)
+            if args.stop_when_all_up and fail_seen and all(s.state == 'UP' for s in states.values()): break
+            if args.wait_for_up and not args.stop_when_all_up and all(s.state == 'UP' for s in states.values()): break
+            if args.cycles and sum(s.sent for s in states.values()) >= args.cycles * len(targets): break
+            time.sleep(max(0, args.interval - (time.monotonic() - cycle_start)))
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if live: live.stop()
+        print_table(targets, states, args, monitor)
+        data = rows(targets, states)
+        elapsed = max(0.001, time.monotonic() - start)
+        for entry in data:
+            entry['estimated_availability_pct'] = round(max(0, 100 * (1 - entry['downtime_seconds'] / elapsed)), 2) if monitor else None
+        print(f'SUMMARY: {len(data)} targets | UP {sum(r["status"] == "UP" for r in data)} | DOWN {sum(r["status"] == "DOWN" for r in data)} | elapsed {format_duration(time.monotonic() - start)}')
+        save_report(args, data, events)
+    return data, events
+
+
 def parse_args(argv=None):
-    """Parse CLI options and reject invalid thresholds and worker limits."""
-    parser = argparse.ArgumentParser(
-        description=f"PESPING v{__version__} - Concurrent ICMP monitor and IPv4 scanner",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
-        epilog=(
-            "Examples:\n"
-            "  python pesping.py -ho 192.0.2.10\n"
-            "  python pesping.py -hf hosts.txt --monitor --only-changes\n"
-            "  python pesping.py -r 192.0.2.100-192.0.2.200\n"
-            "  python pesping.py -r 192.0.2.100-200 --show up\n"
-            "  python pesping.py -s 192.0.2.0/24 --show down\n"
-            "  python pesping.py -s 192.0.2.0/22 --monitor --workers 20\n"
-        ),
-    )
-    source = parser.add_mutually_exclusive_group(required=True)
-    source.add_argument("-hf", "--host_file", dest="host_file", metavar="FILE", help="File containing hosts or IPs")
-    source.add_argument("-ho", "--host", help="Single hostname or IP")
-    source.add_argument("-r", "--range", metavar="START-END", help="IPv4 range; full or abbreviated last octet")
-    source.add_argument("-s", "--subnet", metavar="CIDR", help="IPv4 subnet, e.g. 192.0.2.0/24")
-    parser.add_argument("--monitor", action="store_true", help="Enable continuous monitoring")
-    parser.add_argument("--interval", type=float, default=2, help="Seconds between cycles")
-    parser.add_argument("--timeout", type=float, default=1, help="ICMP timeout in seconds")
-    parser.add_argument("--fail-threshold", type=int, default=3, help="Failures required to declare DOWN")
-    parser.add_argument("--recovery-threshold", type=int, default=2, help="Replies required to declare UP")
-    parser.add_argument("--log", metavar="FILE", help="Save events to log file")
-    parser.add_argument("--csv", metavar="FILE", help="Save events to CSV")
-    parser.add_argument("--show", choices=("all", "up", "down"), default="all", help="Filter results for a single scan")
-    parser.add_argument("--only-changes", action="store_true", help="Show only state changes in monitor mode")
-    parser.add_argument("--wait-for-up", action="store_true", help="Exit when all devices are UP")
-    parser.add_argument("--stop-when-all-up", action="store_true", help="Exit after DOWN event and full recovery")
-    parser.add_argument("--workers", type=int, default=50, help="Maximum simultaneous ping workers")
-    parser.add_argument("--max-hosts", type=int, default=4096, help="Maximum target IPs (safety limit)")
-    args = parser.parse_args(argv)
-    if args.interval <= 0:
-        parser.error("--interval must be greater than 0")
-    if args.timeout <= 0:
-        parser.error("--timeout must be greater than 0")
-    if args.fail_threshold < 1:
-        parser.error("--fail-threshold must be >= 1")
-    if args.recovery_threshold < 1:
-        parser.error("--recovery-threshold must be >= 1")
-    if args.workers < 1:
-        parser.error("--workers must be >= 1")
-    if args.max_hosts < 1:
-        parser.error("--max-hosts must be >= 1")
-    if args.wait_for_up or args.stop_when_all_up:
-        args.monitor = True
-    return args, parser
+    parser = argparse.ArgumentParser(description=f'pesping v{__version__} - ICMP/TCP scanner and live upgrade monitor',
+                                     formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+                                     epilog='Examples: pesping -hf hosts.txt --monitor --excel report.xlsx\n'
+                                            '          pesping -r 192.0.2.100-200 --show up\n'
+                                            '          pesping -ho 192.0.2.10 -c 100 --all --probe-interval 0.2\n'
+                                            '          pesping -s 198.51.100.0/26 --json scan.json\n'
+                                            '          pesping --subnet-file networks.txt --exclude 192.0.2.1')
+    src = parser.add_mutually_exclusive_group(required=True)
+    src.add_argument('-ho', '--host', help='Single host or IP')
+    src.add_argument('-hf', '--host_file', help='UTF-8 file: host,IP or one host per line')
+    src.add_argument('-r', '--range', help='Inclusive IPv4 range, full or short notation')
+    src.add_argument('-s', '--subnet', help='IPv4/IPv6 CIDR subnet')
+    src.add_argument('-sf', '--subnet-file', help='File containing multiple CIDRs, ranges or hosts')
+    parser.add_argument('--exclude', action='append', metavar='IP,CIDR,RANGE', help='Exclude specific targets; repeatable')
+    parser.add_argument('-c', '--count', type=int, default=4, metavar='N', help='Send N probes per target in a single scan (default: 4)')
+    parser.add_argument('--probe-interval', type=float, default=0.2, metavar='SEC', help='Delay between probe rounds when --count > 1 (default: 0.2s)')
+    parser.add_argument('--monitor', action='store_true', help='Continuous UP/DOWN monitoring')
+    parser.add_argument('--watch', action='store_true', help='Repeated availability table')
+    parser.add_argument('--interval', type=float, default=2, help='Seconds between monitoring cycles')
+    parser.add_argument('--timeout', type=float, default=1, help='Timeout per probe in seconds')
+    parser.add_argument('--workers', type=int, default=50, help='Concurrent workers')
+    parser.add_argument('--max-hosts', type=int, default=4096, help='Safety limit for target expansion')
+    parser.add_argument('--fail-threshold', type=int, default=3, help='Failed probes to declare DOWN')
+    parser.add_argument('--recovery-threshold', type=int, default=2, help='Successful probes to declare UP')
+    parser.add_argument('--latency-warning', type=float, default=100, help='Warning RTT in ms')
+    parser.add_argument('--loss-warning', type=float, default=20, help='Warning accumulated packet loss percent')
+    parser.add_argument('--tcp', type=int, metavar='PORT', help='Use TCP connection probe instead of ICMP')
+    parser.add_argument('--ipv6', action='store_true', help='Prefer IPv6 during DNS resolution')
+    parser.add_argument('--reverse-dns', action='store_true', help='Resolve PTR hostnames (included in reports)')
+    parser.add_argument('--all', dest='all_details', action='store_true', help='Show full table: target, expected/reply IP, sent/recv, RTT, loss and outages')
+    parser.add_argument('--show', choices=('all', 'up', 'down'), default='all', help='Filter one-time scan by status; independent of --all')
+    parser.add_argument('--only-changes', action='store_true', help='Show only monitor transition events')
+    parser.add_argument('--no-live', action='store_true', help='Disable in-place Rich live display')
+    parser.add_argument('--wait-for-up', action='store_true', help='Stop when all hosts become UP')
+    parser.add_argument('--stop-when-all-up', action='store_true', help='Stop after detected DOWN and all recover')
+    parser.add_argument('--cycles', type=int, default=0, help='Stop after N monitor cycles; 0=unlimited')
+    parser.add_argument('--log', metavar='FILE', help='Text transition log')
+    parser.add_argument('--csv', metavar='FILE', help='CSV transition log')
+    parser.add_argument('--json', metavar='FILE', help='Final JSON report')
+    parser.add_argument('--history', metavar='FILE', help='Append cumulative per-device history CSV')
+    parser.add_argument('--excel', metavar='FILE', help='Final Excel workbook (pesping[excel])')
+    parser.add_argument('--version', action='version', version=__version__)
+    supplied = list(sys.argv[1:] if argv is None else argv)
+    args = parser.parse_args(supplied)
+    for field in ('interval', 'timeout', 'workers', 'max_hosts', 'fail_threshold', 'recovery_threshold'):
+        if getattr(args, field) <= 0: parser.error(f'--{field.replace("_", "-")} must be > 0')
+    if args.count < 1: parser.error('--count must be >= 1')
+    if args.probe_interval < 0: parser.error('--probe-interval must be >= 0')
+    if (args.monitor or args.watch or args.wait_for_up or args.stop_when_all_up) and ('-c' in supplied or '--count' in supplied):
+        parser.error('-c/--count is for a finite scan; use --cycles for monitoring')
+    if args.cycles < 0: parser.error('--cycles must be >= 0')
+    if args.tcp is not None and not 1 <= args.tcp <= 65535: parser.error('--tcp must be a port from 1 to 65535')
+    if args.loss_warning < 0 or args.loss_warning > 100: parser.error('--loss-warning must be from 0 to 100')
+    return args
 
 
-# ============================================================================
-# PROGRAM ENTRY POINT
-# ============================================================================
-def main():
-    """Select the input targets and dispatch to scan or monitoring mode."""
-    args, parser = parse_args()
-    hosts = load_targets(args, parser)
-    if args.monitor:
-        monitor_hosts(args, hosts)
-    else:
-        single_scan(args, hosts)
+def main(argv=None):
+    args = parse_args(argv)
+    try:
+        targets = load_targets(args)
+        run(targets, args)
+    except (ValueError, OSError, RuntimeError) as e:
+        print(f'ERROR: {e}', file=sys.stderr)
+        return 2
+    return 0
 
 
-if __name__ == "__main__":
-    main()
+if __name__ == '__main__':
+    sys.exit(main())
