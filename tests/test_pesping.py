@@ -110,7 +110,7 @@ def test_count_100_and_last_response_ip_persists():
     assert data[0]['sent'] == 100
     assert data[0]['received'] == 75
     assert data[0]['loss_pct'] == 25
-    assert data[0]['status'] == 'UP'
+    assert data[0]['status'] == 'DEGRADED'
     assert data[0]['resolved_ip'] == '192.0.2.10'
     assert data[0]['response_ip'] == '192.0.2.10'
 
