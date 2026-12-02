@@ -190,8 +190,8 @@ def valid_echo_reply(output: str, expected_ip: str) -> bool:
         )):
             continue
         # Validate the reply's source, not the address in a ping header.
-        windows_reply = re.search(r'^(?:reply from|respuesta desde)\\s+([^:\\s]+)', line, re.I)
-        unix_reply = re.search(r'\\bbytes from\\s+([^:\\s]+)', line, re.I)
+        windows_reply = re.search(r'^(?:reply from|respuesta desde)\s+([^:\s]+)', line, re.I)
+        unix_reply = re.search(r'\bbytes from\s+([^:\s]+)', line, re.I)
         match = windows_reply or unix_reply
         if not match:
             continue
@@ -201,7 +201,7 @@ def valid_echo_reply(output: str, expected_ip: str) -> bool:
             target_ip = ipaddress.ip_address(expected_ip.split('%', 1)[0])
         except ValueError:
             continue
-        if source_ip == target_ip and re.search(r'\\b(?:time|tiempo|zeit|temps)\\s*[=<]\\s*[\\d.,]+\\s*ms\\b', line, re.I):
+        if source_ip == target_ip and re.search(r'\b(?:time|tiempo|zeit|temps)\s*[=<]\s*[\d.,]+\s*ms\b', line, re.I):
             return True
     return False
 
