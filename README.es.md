@@ -1,122 +1,58 @@
-# pesping v1.2.2
+# pesping v1.3.0rc1
 
-**Escáner ICMP/TCP concurrente y monitor de upgrades con tabla en tiempo real.** [English documentation](README.md).
+**Versión de evaluación local. No está publicada en GitHub ni en PyPI.**
 
-Compatible con Windows, Linux y macOS (Python 3.10+). Al pasar un archivo de hosts, muestra una **tabla con el nombre del dispositivo, destino, IP resuelta y la IP que respondió**. Si el dispositivo no responde, `REPLY IP` muestra `-`, aunque exista una IP resuelta por DNS.
+Herramienta de diagnóstico para ingenieros de redes: ping concurrente, monitoreo de disponibilidad, traceroute ICMP nativo IPv4, tablas sencillas con `tabulate`, reportes JSON y Excel.
 
-## Instalación
+## Instalación desde la carpeta del proyecto
 
 ```powershell
-py -m pip install -e .
-# Para generar reportes Excel:
 py -m pip install -e ".[excel]"
 pesping --help
 ```
 
-Después de publicar en PyPI: `pip install 'pesping[excel]'`.
+## Argumentos principales
 
-## Ejemplo hosts.txt
+| Corto | Largo | Función |
+| --- | --- | --- |
+| `-h` | `--host` | Una IP o hostname; la ayuda queda como `--help` |
+| `-hf` | `--hostfile` | Archivo de equipos o IPs |
+| `-t` | `--traceroute` | Traceroute ICMP IPv4 nativo |
+| `-s` | `--subnet` | Red CIDR |
+| `-r` | `--range` | Rango de direcciones |
+| `-a` | `--all` | Estadísticas detalladas |
 
-```text
-# nombre,IPv4
-switch01.example.test,192.0.2.10
-switch02.example.test,192.0.2.11
-router01.example.test
-192.0.2.12
-```
+Se conservan `-sf`, `-c` (4 paquetes por destino de forma predeterminada), `--monitor`, `--timeout`, `--workers`, `--show`, `--json`, `--excel`, `--exclude` y otras opciones existentes.
 
-Se aceptan nombres DNS sin IP y registros `nombre,dirección`. Todas las direcciones pertenecen a rangos de documentación y los nombres `.test` son ficticios.
-
-## Comandos
+## Ejemplos
 
 ```powershell
-# Una IP o un hostname
-pesping -ho 192.0.2.10
-# Lista de hosts y tabla con IPs que respondieron
+pesping -h 192.0.2.10
 pesping -hf hosts.txt
-pesping -hf hosts.txt --show up
-# Rangos abreviados y completos
+pesping -hf hosts.txt -a
+pesping -hf hosts.txt -c 100 -a
 pesping -r 192.0.2.100-200
-pesping -r 192.0.2.100-192.0.2.200
-# CIDR, varias redes y exclusiones
 pesping -s 198.51.100.0/26
-pesping -sf networks.txt --exclude 192.0.2.1
-# Dashboard continuo o tabla periódica
-pesping -hf hosts.txt --monitor
-pesping -hf hosts.txt --watch --interval 3 --cycles 20
-# Sólo cambios de UP/DOWN
-pesping -hf hosts.txt --monitor --only-changes --stop-when-all-up
-# Comprobar TCP 443 o usar IPv6
-pesping -hf hosts.txt --tcp 443
-pesping -ho 2001:db8::10 --ipv6
-# DNS reverso, JSON, Excel, historial y evidencias
-pesping -hf hosts.txt --reverse-dns --json scan.json --excel scan.xlsx
-pesping -hf hosts.txt --monitor --json results.json --excel upgrade.xlsx --history history.csv --csv events.csv --log events.log
+pesping -h 192.0.2.50 -t
+pesping -hf hosts.txt -t --max-hops 30 --trace-probes 3
+pesping -h 192.0.2.50 -t --json trace.json --excel trace.xlsx
+pesping --help
 ```
 
-Un archivo `networks.txt` puede incluir CIDR IPv4/IPv6, rangos IPv4, IPs sueltas, hostnames y comentarios. Las direcciones repetidas se eliminan. En CIDR IPv4 ordinarios se excluyen red/broadcast; se admiten `/31` y `/32`. Los rangos incluyen ambos extremos. `--max-hosts` limita la expansión predeterminada a 4096 destinos.
+La salida normal es `HOST | IP | STATUS`; con `-a` se muestran las estadísticas. `UP`: todas las sondas enviadas recibieron respuestas válidas; `DEGRADED`: sólo una parte; `DOWN`: ninguna respuesta válida. Los mensajes `Destination host unreachable` no cuentan como respuestas exitosas.
 
-## Columnas de la tabla
+Traceroute produce la tabla `HOP | IP | RTT 1 | RTT 2 | RTT 3 | STATUS` y un resumen. Envía tres solicitudes ICMP Echo por salto con TTL creciente. En Windows utiliza la API nativa `IcmpSendEcho`; en Linux/macOS necesita permisos para sockets ICMP raw (por ejemplo, `sudo` o `CAP_NET_RAW`). El traceroute nativo de esta versión sólo acepta IPv4 y aún requiere validación en equipos Windows reales. Si hay ECMP, diferentes sondas del mismo salto podrían mostrar distintos routers; la tabla utiliza la primera IP observada.
 
-| Columna | Significado |
-|---|---|
-| HOST | Nombre de equipo o alias del archivo |
-| TARGET | Hostname o IP indicada como destino |
-| RESOLVED IP | IP seleccionada tras resolver DNS (aun cuando el ping falle) |
-| REPLY IP | IP utilizada **sólo si respondió**; `-` en caso contrario |
-| STATUS | UP / DOWN / PENDING en la fase inicial del monitor |
-| RTT ms | Latencia ICMP o duración de conexión TCP |
-| LOSS % | Porcentaje de intentos sin respuesta exitosa |
-| OUTAGES | Caídas confirmadas |
+**Importante:** El ping normal aún utiliza el comando `ping` del sistema, pero verifica que exista una respuesta real desde la dirección destino. La migración completa del ping al motor ICMP nativo queda pendiente. Las respuestas ICMP no garantizan disponibilidad de aplicaciones ni que todos los saltos intermedios vayan a responder.
 
-Si un hostname tiene varias IPs DNS, la herramienta comprueba una dirección preferida, normalmente IPv4 o IPv6 con `--ipv6`, **no todas**. Si se utiliza `--tcp`, UP significa conexión TCP establecida, no una respuesta ICMP.
+Todas las IPs de ejemplo están reservadas para documentación (RFC 5737). Realiza pruebas sólo sobre infraestructura autorizada.
 
-## Monitoreo avanzado
+## Interfaz interactiva con Textual
 
-- Dashboard con `rich`, actualizado en la terminal. `--no-live` genera una tabla en cada ciclo; `--only-changes` muestra únicamente eventos de estado.
-- Confirmación de caídas: `--fail-threshold 3`; recuperación: `--recovery-threshold 2`.
-- Configuración: `--interval`, `--timeout`, `--workers`, `--max-hosts`.
-- Alertas visuales de degradación: `--latency-warning 100` (ms), `--loss-warning 20` (%). No alteran los estados UP/DOWN.
-- Reportes con latencia mínima/media/máxima, pérdida, éxito de sondas, disponibilidad estimada de la sesión, interrupciones y downtime.
-- DNS reverso opcional con `--reverse-dns`, incluido en los reportes.
-- `--excel`: hojas Summary, Devices, Events y Statistics; `--json`: datos estructurados; `--history`: CSV histórico acumulativo; `--csv` y `--log`: eventos.
-- Para detener: Ctrl+C. `--cycles N` limita ciclos. `--wait-for-up` y `--stop-when-all-up` conservan las opciones anteriores.
+Al ejecutar un escaneo o traceroute **finito** en una terminal interactiva, aparece una tabla con las secciones desplegables `PING SCAN SUMMARY`, `TRACEROUTE SUMMARY` y `DETAILED STATISTICS` (esta última con `-a`). Haz clic en el encabezado del bloque o usa el teclado para abrir y cerrarlo; `q` sale. En PowerShell o la terminal integrada de VS Code funciona siempre que exista una consola TTY real.
 
-**Importante:** el RTT depende del texto que devuelve el comando ping del sistema, y puede quedar como `-` si está en otro idioma. La pérdida y el porcentaje de éxito corresponden a las muestras observadas. La disponibilidad estimada de una sesión **no es un SLA contractual**, ni reconstruye períodos entre ejecuciones. Una IP sin respuesta ICMP puede estar protegida por firewall.
+- `--tui`: fuerza la interfaz interactiva al terminar un escaneo finito.
+- `--no-tui`: conserva salida de `tabulate` y bloques `rich.Panel`/ASCII, ideal para logs, redirección y automatización.
+- El monitoreo continuo `--monitor` mantiene salida tradicional: la vista interactiva para monitoreo en vivo aún no está implementada.
 
-## Pruebas y publicación
-
-```powershell
-py -m pip install -e ".[excel]" pytest
-py -m pytest -q
-py -m pip install build twine
-py -m build
-py -m twine check dist/*
-```
-
-No se incluye ninguna IP de producción, usuario real ni contraseña. Los reportes ejecutados en redes reales sí pueden almacenar datos internos y deben protegerse. Licencia MIT.
-
-## Escaneo de múltiples paquetes e IP esperada (v1.2.2)
-
-Por defecto un escaneo único envía cuatro paquetes por destino. Con `-c 100`, envía **100 paquetes por host**, contando enviados, recibidos, pérdida de paquetes y RTT promedio/mínimo/máximo de las respuestas exitosas. Las rondas se ejecutan concurrentemente; `--probe-interval` define la pausa entre rondas (0.2 segundos por defecto).
-
-```powershell
-pesping -hf hosts.txt -c 100
-pesping -ho 192.0.2.10 -c 100 --probe-interval 0.1
-pesping -s 198.51.100.0/26 -c 5 --show down
-```
-
-La tabla muestra TARGET (destino original), EXPECTED IP (dirección resuelta aunque esté DOWN) y REPLY IP (última dirección confirmada por una respuesta o `-` si nunca respondió). Si DNS falla, EXPECTED IP muestra `-` y TARGET conserva el hostname. En un escaneo finito, UP significa al menos una respuesta; LOSS % refleja fallos parciales. Para monitoreo continuo utiliza `--monitor --cycles N` en vez de `-c`. El ping no garantiza la salud de las aplicaciones.
-
-## Tabla sencilla y modo detallado (v1.2.2)
-En un escaneo normal se envían **4 paquetes por host**. La tabla predeterminada incluye únicamente **HOST | IP | STATUS**; IP muestra el destino esperado o resuelto por DNS, incluso si no responde. Si un nombre no se resuelve, muestra `-`.
-
-```powershell
-pesping -hf hosts.txt                  # 4 paquetes, tabla sencilla
-pesping -hf hosts.txt --all            # Tabla completa con RTT, pérdida y respuesta
-pesping -hf hosts.txt -c 100 --all     # 100 paquetes por equipo
-pesping -hf hosts.txt --show down      # Solo DOWN
-pesping -hf hosts.txt --show all --all # Todos los estados y columnas
-```
-
-`--show all` significa *todos los estados*, mientras que `--all` significa *todas las columnas*. En monitoreo continuo, cada ciclo realiza una prueba; `-c` no aplica.
+**Nota:** traceroute IPv4 usa sondas ICMP nativas, mientras el ping estándar todavía usa el comando `ping` con verificación estricta del Echo Reply. Antes de publicar, validar la API ICMP de Windows y los permisos de sockets en Linux/macOS.
