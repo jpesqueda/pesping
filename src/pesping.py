@@ -522,7 +522,6 @@ def run(targets: list[Target], args: argparse.Namespace) -> tuple[list[dict], li
                 time.sleep(args.probe_interval)
                 continue
             if not args.only_changes:
-                if not args.no_live and sys.stdout.isatty(): print('\033[2J\033[H', end='')
                 print_table(targets, states, args, True)
             if args.stop_when_all_up and fail_seen and all(s.state == 'UP' for s in states.values()): break
             if args.wait_for_up and not args.stop_when_all_up and all(s.state == 'UP' for s in states.values()): break
