@@ -28,7 +28,7 @@ import sys
 import time
 from typing import Optional
 
-__version__ = '1.3.0'
+__version__ = '1.3.1'
 
 try:
     from tabulate import tabulate
@@ -454,15 +454,16 @@ def summary_text(lines: list[tuple[str, str]]) -> str:
 
 
 def print_summary(title: str, lines: list[tuple[str, str]]) -> None:
-    """Rich Panel in regular terminals, plain ASCII fallback."""
-    try:
-        from rich.console import Console
-        from rich.panel import Panel
-    except ImportError:
-        border = '=' * 54
-        print(f'\n{border}\n{title}\n{border}\n{summary_text(lines)}\n{border}')
-    else:
-        Console().print(Panel(summary_text(lines), title=title, expand=False, border_style='cyan'))
+    """Print a bordered, static console summary without a TUI."""
+    rows = [f'{name:<17}: {value}' for name, value in lines]
+    width = max(46, len(title) + 4, *(len(row) + 4 for row in rows))
+    print()
+    print('+' + '-' * (width - 2) + '+')
+    print('| ' + title.center(width - 4) + ' |')
+    print('+' + '-' * (width - 2) + '+')
+    for row in rows:
+        print('| ' + row.ljust(width - 4) + ' |')
+    print('+' + '-' * (width - 2) + '+')
 
 
 def show_summary(targets: list[Target], data: list[dict], elapsed: float, monitor: bool) -> None:
@@ -491,9 +492,7 @@ def run(targets: list[Target], args: argparse.Namespace) -> tuple[list[dict], li
     monitor = args.monitor or args.watch or args.wait_for_up or args.stop_when_all_up
     fail_seen = False
     start = time.monotonic()
-    live = None
     try:
-        if live: live.start()
         while True:
             cycle_start = time.monotonic()
             results = run_cycle(targets, args)
@@ -532,25 +531,13 @@ def run(targets: list[Target], args: argparse.Namespace) -> tuple[list[dict], li
     except KeyboardInterrupt:
         pass
     finally:
-        if live: live.stop()
-        if not getattr(args, 'tui', False):
-            print_table(targets, states, args, monitor)
+        print_table(targets, states, args, monitor)
         data = rows(targets, states)
         elapsed = max(0.001, time.monotonic() - start)
         for entry in data:
             entry['estimated_availability_pct'] = round(max(0, 100 * (1 - entry['downtime_seconds'] / elapsed)), 2) if monitor else None
-        if not getattr(args, 'tui', False):
-            show_summary(targets, data, time.monotonic() - start, monitor)
+        show_summary(targets, data, time.monotonic() - start, monitor)
         save_report(args, data, events)
-        if getattr(args, 'tui', False):
-            try:
-                from pesping_tui import show_scan
-                columns, records = _table_data(targets, states, args, False)
-                show_scan(columns, [v for v, _ in records], data, time.monotonic() - start, args)
-            except ImportError as exc:
-                print(f'Textual UI unavailable ({exc}); showing plain results.', file=sys.stderr)
-                print_table(targets, states, args, monitor)
-                show_summary(targets, data, time.monotonic() - start, monitor)
     return data, events
 
 
@@ -707,21 +694,20 @@ def trace_table(trace: dict, args: argparse.Namespace) -> tuple[list[str], list[
 
 
 def run_traceroute(targets: list[Target], args: argparse.Namespace) -> list[dict]:
-    """Gather ICMP traceroutes; show Textual UI on TTY or plain tabulate output."""
+    """Gather ICMP traceroutes and print a simple console table."""
     started = time.monotonic()
     with futures.ThreadPoolExecutor(max_workers=min(args.workers, len(targets))) as pool:
         traces = list(pool.map(lambda t: traceroute_target(t, args), targets))
     elapsed = time.monotonic() - started
-    if not getattr(args, 'tui', False):
-        for trace in traces:
-            print(f'\nPESPING v{__version__} - ICMP TRACEROUTE')
-            print(f'Target: {trace["host"]} ({trace["ip"]}) | Max hops: {args.max_hops} | Probes/hop: {args.trace_probes}')
-            headings, table_rows = trace_table(trace, args)
-            print(tabulate(table_rows, headers=headings, tablefmt='simple', disable_numparse=True))
-            if trace.get('error'):
-                print(f'Error: {trace["error"]}')
-            print(f'Trace status: {trace["status"]}')
-        print_summary('TRACEROUTE SUMMARY', trace_summary_lines(traces, elapsed))
+    for trace in traces:
+        print(f'\nPESPING v{__version__} - ICMP TRACEROUTE')
+        print(f'Target: {trace["host"]} ({trace["ip"]}) | Max hops: {args.max_hops} | Probes/hop: {args.trace_probes}')
+        headings, table_rows = trace_table(trace, args)
+        print(tabulate(table_rows, headers=headings, tablefmt='simple', disable_numparse=True))
+        if trace.get('error'):
+            print(f'Error: {trace["error"]}')
+        print(f'Trace status: {trace["status"]}')
+    print_summary('TRACEROUTE SUMMARY', trace_summary_lines(traces, elapsed))
     if args.json:
         file = Path(args.json)
         file.parent.mkdir(parents=True, exist_ok=True)
@@ -746,16 +732,6 @@ def run_traceroute(targets: list[Target], args: argparse.Namespace) -> list[dict
         file = Path(args.excel)
         file.parent.mkdir(parents=True, exist_ok=True)
         wb.save(file)
-    if getattr(args, 'tui', False):
-        try:
-            from pesping_tui import show_traceroute
-            show_traceroute(traces, args, elapsed)
-        except ImportError as exc:
-            print(f'Textual UI unavailable ({exc}); results saved where requested.', file=sys.stderr)
-            for trace in traces:
-                h, rr = trace_table(trace, args)
-                print(f'\n{trace["host"]}: {trace["status"]}\n' + tabulate(rr, headers=h, tablefmt='simple'))
-            print_summary('TRACEROUTE SUMMARY', trace_summary_lines(traces, elapsed))
     return traces
 
 
@@ -804,8 +780,6 @@ def parse_args(argv=None):
     parser.add_argument('--excel', metavar='FILE', help='Final Excel workbook (pesping[excel])')
     parser.add_argument('--version', action='version', version=__version__)
     parser.add_argument('--help', action='help', help='Show this help message and exit')
-    parser.add_argument('--tui', action='store_true', help='Show an interactive Textual results view (requires terminal)')
-    parser.add_argument('--no-tui', action='store_true', help='Always print plain tables and summary panels')
     parser.add_argument('--max-hops', type=int, default=30, metavar='N', help='Maximum traceroute TTL (default: 30)')
     parser.add_argument('--trace-probes', type=int, default=3, metavar='N', help='ICMP probes per traceroute hop (default: 3)')
     supplied = list(sys.argv[1:] if argv is None else argv)
@@ -813,7 +787,6 @@ def parse_args(argv=None):
     for field in ('interval', 'timeout', 'workers', 'max_hosts', 'fail_threshold', 'recovery_threshold', 'max_hops', 'trace_probes'):
         if getattr(args, field) <= 0: parser.error(f'--{field.replace("_", "-")} must be > 0')
     if args.count < 1: parser.error('--count must be >= 1')
-    if args.tui and args.no_tui: parser.error('--tui and --no-tui cannot be combined')
     if args.traceroute and (args.monitor or args.watch or args.tcp or args.ipv6):
         parser.error('Traceroute IPv4 cannot be combined with --monitor, --watch, --tcp or --ipv6')
     if args.probe_interval < 0: parser.error('--probe-interval must be >= 0')
@@ -830,9 +803,6 @@ def main(argv=None):
     try:
         targets = load_targets(args)
         monitor = args.monitor or args.watch or args.wait_for_up or args.stop_when_all_up
-        if args.tui and monitor:
-            raise ValueError('--tui is currently supported for finite scans and traceroutes, not continuous monitoring')
-        args.tui = bool((args.tui or (sys.stdin.isatty() and sys.stdout.isatty())) and not args.no_tui and not monitor)
         if args.traceroute:
             run_traceroute(targets, args)
         else:
