@@ -1,6 +1,6 @@
 # pesping v1.3.1
 
-**Versión estable v1.3.1.**
+**Código v1.3.1 disponible en GitHub; publicación en PyPI pendiente.**
 
 Herramienta de diagnóstico para ingenieros de redes: ping concurrente, monitoreo de disponibilidad, traceroute ICMP nativo IPv4, tablas sencillas con `tabulate`, reportes JSON y Excel.
 
@@ -47,12 +47,8 @@ Traceroute produce la tabla `HOP | IP | RTT 1 | RTT 2 | RTT 3 | STATUS` y un res
 
 Todas las IPs de ejemplo están reservadas para documentación (RFC 5737). Realiza pruebas sólo sobre infraestructura autorizada.
 
-## Interfaz interactiva con consola
+## Salida normal de consola
 
-Al ejecutar un escaneo o traceroute **finito** en una terminal interactiva, aparece una tabla con las secciones desplegables `PING SCAN SUMMARY`, `TRACEROUTE SUMMARY` y `DETAILED STATISTICS` (esta última con `-a`). Haz clic en el encabezado del bloque o usa el teclado para abrir y cerrarlo; `q` sale. En PowerShell o la terminal integrada de VS Code funciona siempre que exista una consola TTY real.
+pesping muestra los resultados en una tabla sencilla con `tabulate` y termina con un bloque fijo `PING SCAN SUMMARY` o `TRACEROUTE SUMMARY` delimitado por bordes ASCII. **No hay ventanas, interfaz interactiva ni secciones desplegables.** Utiliza `-a` para mostrar más columnas. `--monitor` imprime cada ciclo en la consola sin borrar la pantalla, ideal para PowerShell, VS Code y logs.
 
-- ``: fuerza la interfaz interactiva al terminar un escaneo finito.
-- ``: conserva salida de `tabulate` y bloques `rich.Panel`/ASCII, ideal para logs, redirección y automatización.
-- El monitoreo continuo `--monitor` mantiene salida tradicional: la vista interactiva para monitoreo en vivo aún no está implementada.
-
-**Nota:** traceroute IPv4 usa sondas ICMP nativas, mientras el ping estándar todavía usa el comando `ping` con verificación estricta del Echo Reply. Antes de publicar, validar la API ICMP de Windows y los permisos de sockets en Linux/macOS.
+**Nota:** traceroute IPv4 utiliza sondas ICMP nativas. El ping normal todavía utiliza el comando `ping` del sistema con validación estricta de Echo Reply. Es necesario realizar pruebas específicas de traceroute en Windows y de permisos de sockets en Linux/macOS.
