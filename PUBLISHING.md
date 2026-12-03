@@ -41,8 +41,8 @@ py -m twine check dist/*
 Los commits normales **no** publican en PyPI. No subas tokens ni contraseñas. PyPI no permite reemplazar archivos de una versión ya publicada.
 
 
-## v1.3.0rc1 preview
+## v1.3.0 preview
 
-This release candidate is committed to GitHub for testing only. Do not create a GitHub Release until Windows traceroute, Textual UI, and CI have been validated. Publishing a GitHub Release triggers the PyPI workflow automatically.
+Stable release v1.3.0: confirm CI is successful before publishing a GitHub Release. Publishing triggers the PyPI workflow automatically.
 
-Esta versión candidata está disponible únicamente en GitHub para pruebas. No crees una Release hasta validar traceroute en Windows, Textual y CI. Publicar una Release en GitHub activa automáticamente el workflow de PyPI.
+Versión estable v1.3.0: confirma que CI esté en verde antes de publicar una Release en GitHub. Esto activa automáticamente el workflow de PyPI.
