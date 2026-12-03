@@ -1,6 +1,6 @@
 # pesping v1.3.0rc1
 
-**Local evaluation build — not released to GitHub or PyPI.**
+**GitHub preview build — not published to PyPI.**
 
 Simple network diagnostics for engineers: concurrent ICMP scan, availability monitoring, native IPv4 ICMP traceroute with tabulate-style tables, JSON and Excel exports.
 
