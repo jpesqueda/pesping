@@ -62,20 +62,19 @@ def test_hostfile_with_hyphenated_switch_names(tmp_path):
     assert [(t.name,t.address) for t in targets] == [('SW-CORE-01','192.0.2.10'), ('SW-ACCESS-02','192.0.2.11')]
 
 
-def test_main_routes_traceroute_and_respects_no_tui():
+def test_main_routes_traceroute_plain():
     with patch.object(pesping, 'run_traceroute', return_value=[]) as traced, \
          patch.object(pesping, 'run') as pinged:
-        code = pesping.main(['-h', '192.0.2.50', '-t', '--no-tui'])
+        code = pesping.main(['-h', '192.0.2.50', '-t'])
     assert code == 0
     traced.assert_called_once()
     pinged.assert_not_called()
-    assert traced.call_args.args[1].tui is False
 
 
-def test_main_routes_scan_and_respects_no_tui():
+def test_main_routes_scan_plain():
     with patch.object(pesping, 'run') as pinged, \
          patch.object(pesping, 'run_traceroute') as traced:
-        code = pesping.main(['-h', '192.0.2.10', '--no-tui'])
+        code = pesping.main(['-h', '192.0.2.10'])
     assert code == 0
     pinged.assert_called_once()
     traced.assert_not_called()
@@ -93,16 +92,12 @@ def test_summary_counts_and_duration():
     assert dict(pesping.trace_summary_lines(traces, 5.2))['INCOMPLETE'] == '1'
 
 
-def test_tui_selection_and_conflicts():
-    import pytest
-    assert pesping.parse_args(['-h', '192.0.2.10', '--tui']).tui is True
-    with pytest.raises(SystemExit):
-        pesping.parse_args(['-h', '192.0.2.10', '--tui', '--no-tui'])
+def test_plain_console_only():
+    assert not hasattr(pesping.parse_args(['-h', '192.0.2.10']), 'tui')
 
 
 def test_scan_plain_output_and_summary(capsys):
-    conf = pesping.parse_args(['-h', '192.0.2.10', '--no-tui', '--probe-interval', '0'])
-    conf.tui = False
+    conf = pesping.parse_args(['-h', '192.0.2.10', '--probe-interval', '0'])
     with patch.object(pesping, 'probe', return_value=pesping.Probe(True, '192.0.2.10', 1.1)):
         records, _ = pesping.run([pesping.Target('SW-LAB', '192.0.2.10')], conf)
     text = capsys.readouterr().out
@@ -112,8 +107,7 @@ def test_scan_plain_output_and_summary(capsys):
 
 
 def test_traceroute_plain_output_and_summary(capsys):
-    conf = pesping.parse_args(['-h', '192.0.2.50', '-t', '--no-tui'])
-    conf.tui = False
+    conf = pesping.parse_args(['-h', '192.0.2.50', '-t'])
     with patch.object(pesping, 'trace_probe', return_value=pesping.TraceReply('192.0.2.50', 3, 'REACHED')):
         traces = pesping.run_traceroute([pesping.Target('SW-LAB', '192.0.2.50')], conf)
     text = capsys.readouterr().out
