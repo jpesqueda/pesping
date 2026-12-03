@@ -57,7 +57,7 @@ def test_rtt_parsing():
 
 
 def test_transitions_and_downtime():
-    conf = args('-ho', '192.0.2.10', '--fail-threshold', '2', '--recovery-threshold', '2')
+    conf = args('-h', '192.0.2.10', '--fail-threshold', '2', '--recovery-threshold', '2')
     stats = pesping.Stats()
     assert pesping.update(stats, pesping.Probe(True), conf, 10) is None
     assert pesping.update(stats, pesping.Probe(True), conf, 12) == 'INITIAL_UP'
@@ -83,7 +83,7 @@ def test_table_and_response_ip_only_on_success():
 def test_mock_scan_outputs(tmp_path):
     report = tmp_path / 'report.json'
     excel = tmp_path / 'report.xlsx'
-    conf = args('-ho', 'router01.example.test', '--json', str(report), '--excel', str(excel))
+    conf = args('-h', 'router01.example.test', '--json', str(report), '--excel', str(excel))
     with patch.object(pesping, 'probe', return_value=pesping.Probe(True, '192.0.2.10', 1.5)):
         data, events = pesping.run([pesping.Target('router01.example.test', 'router01.example.test')], conf)
     assert data[0]['response_ip'] == '192.0.2.10'
@@ -92,7 +92,7 @@ def test_mock_scan_outputs(tmp_path):
 
 
 def test_mock_monitor_cycles():
-    conf = args('-ho', '192.0.2.10', '--monitor', '--cycles', '3', '--fail-threshold', '1', '--recovery-threshold', '1', '--only-changes')
+    conf = args('-h', '192.0.2.10', '--monitor', '--cycles', '3', '--fail-threshold', '1', '--recovery-threshold', '1', '--only-changes')
     sequence = iter([pesping.Probe(True, '192.0.2.10', 2), pesping.Probe(False, '192.0.2.10'), pesping.Probe(True, '192.0.2.10', 3)])
     with patch.object(pesping, 'probe', side_effect=lambda *_: next(sequence)), patch.object(pesping.time, 'sleep'):
         data, events = pesping.run([pesping.Target('test', '192.0.2.10')], conf)
@@ -101,7 +101,7 @@ def test_mock_monitor_cycles():
 
 
 def test_count_100_and_last_response_ip_persists():
-    conf = args('-ho', '192.0.2.10', '-c', '100', '--probe-interval', '0')
+    conf = args('-h', '192.0.2.10', '-c', '100', '--probe-interval', '0')
     target = pesping.Target('SW-LAB-01', '192.0.2.10')
     observations = [pesping.Probe(True, '192.0.2.10', 2.0)] * 75 + [pesping.Probe(False, '192.0.2.10')] * 25
     seq = iter(observations)
@@ -116,7 +116,7 @@ def test_count_100_and_last_response_ip_persists():
 
 
 def test_count_all_lost_expected_ip_visible():
-    conf = args('-ho', 'router01.example.test', '-c', '3', '--probe-interval', '0')
+    conf = args('-h', 'router01.example.test', '-c', '3', '--probe-interval', '0')
     target = pesping.Target('router01.example.test', 'router01.example.test')
     with patch.object(pesping, 'probe', return_value=pesping.Probe(False, '198.51.100.42')):
         data, _ = pesping.run([target], conf)
@@ -129,20 +129,20 @@ def test_count_all_lost_expected_ip_visible():
 
 def test_count_invalid_or_unsupported_mode():
     with pytest.raises(SystemExit):
-        args('-ho', '192.0.2.10', '-c', '0')
+        args('-h', '192.0.2.10', '-c', '0')
     with pytest.raises(SystemExit):
-        args('-ho', '192.0.2.10', '-c', '100', '--monitor')
+        args('-h', '192.0.2.10', '-c', '100', '--monitor')
 
 
 def test_default_four_and_all_flag():
-    assert pesping.parse_args(['-ho', '192.0.2.10']).count == 4
-    assert not pesping.parse_args(['-ho', '192.0.2.10']).all_details
-    assert pesping.parse_args(['-ho', '192.0.2.10', '--all']).all_details
-    assert pesping.parse_args(['-ho', '192.0.2.10', '-c', '100']).count == 100
+    assert pesping.parse_args(['-h', '192.0.2.10']).count == 4
+    assert not pesping.parse_args(['-h', '192.0.2.10']).all_details
+    assert pesping.parse_args(['-h', '192.0.2.10', '--all']).all_details
+    assert pesping.parse_args(['-h', '192.0.2.10', '-c', '100']).count == 100
 
 
 def test_compact_table_down_shows_expected_ip():
-    conf = pesping.parse_args(['-ho', '192.0.2.10'])
+    conf = pesping.parse_args(['-h', '192.0.2.10'])
     tgt = pesping.Target('router01.example.test', '192.0.2.10')
     stats = pesping.Stats(state='DOWN', sent=4, received=0, last=pesping.Probe(False, '192.0.2.10'))
     columns, data = pesping._table_data([tgt], {tgt.address: stats}, conf, False)
@@ -155,9 +155,9 @@ def test_compact_table_down_shows_expected_ip():
 
 
 def test_monitor_accepts_default_four_but_rejects_count():
-    assert pesping.parse_args(['-ho', '192.0.2.10', '--monitor']).count == 4
+    assert pesping.parse_args(['-h', '192.0.2.10', '--monitor']).count == 4
     with pytest.raises(SystemExit):
-        pesping.parse_args(['-ho', '192.0.2.10', '--monitor', '-c', '100'])
+        pesping.parse_args(['-h', '192.0.2.10', '--monitor', '-c', '100'])
 
 
 def test_unreachable_icmp_errors_are_not_echo_replies():
@@ -180,7 +180,7 @@ def test_unreachable_icmp_errors_are_not_echo_replies():
 
 def test_windows_ping_returncode_zero_does_not_mean_up():
     from types import SimpleNamespace
-    conf = pesping.parse_args(['-ho', '192.0.2.10'])
+    conf = pesping.parse_args(['-h', '192.0.2.10'])
     target = pesping.Target('SW-LAB', '192.0.2.10')
     fake = SimpleNamespace(returncode=0, stdout="Reply from 192.0.2.1: Destination host unreachable.", stderr="")
     with patch.object(pesping.platform, 'system', return_value='Windows'), patch.object(pesping.subprocess, 'run', return_value=fake):
@@ -190,7 +190,7 @@ def test_windows_ping_returncode_zero_does_not_mean_up():
 
 
 def test_one_reply_three_losses_is_degraded():
-    conf = pesping.parse_args(['-ho', '192.0.2.10', '--probe-interval', '0'])
+    conf = pesping.parse_args(['-h', '192.0.2.10', '--probe-interval', '0'])
     target = pesping.Target('SW-LAB', '192.0.2.10')
     reply = pesping.Probe(True, '192.0.2.10', 1)
     failed = pesping.Probe(False, '192.0.2.10')
