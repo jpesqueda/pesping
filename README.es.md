@@ -1,6 +1,6 @@
-# pesping v1.3.0
+# pesping v1.3.1
 
-**Versión estable v1.3.0.**
+**Versión estable v1.3.1.**
 
 Herramienta de diagnóstico para ingenieros de redes: ping concurrente, monitoreo de disponibilidad, traceroute ICMP nativo IPv4, tablas sencillas con `tabulate`, reportes JSON y Excel.
 
@@ -47,12 +47,12 @@ Traceroute produce la tabla `HOP | IP | RTT 1 | RTT 2 | RTT 3 | STATUS` y un res
 
 Todas las IPs de ejemplo están reservadas para documentación (RFC 5737). Realiza pruebas sólo sobre infraestructura autorizada.
 
-## Interfaz interactiva con Textual
+## Interfaz interactiva con consola
 
 Al ejecutar un escaneo o traceroute **finito** en una terminal interactiva, aparece una tabla con las secciones desplegables `PING SCAN SUMMARY`, `TRACEROUTE SUMMARY` y `DETAILED STATISTICS` (esta última con `-a`). Haz clic en el encabezado del bloque o usa el teclado para abrir y cerrarlo; `q` sale. En PowerShell o la terminal integrada de VS Code funciona siempre que exista una consola TTY real.
 
-- `--tui`: fuerza la interfaz interactiva al terminar un escaneo finito.
-- `--no-tui`: conserva salida de `tabulate` y bloques `rich.Panel`/ASCII, ideal para logs, redirección y automatización.
+- ``: fuerza la interfaz interactiva al terminar un escaneo finito.
+- ``: conserva salida de `tabulate` y bloques `rich.Panel`/ASCII, ideal para logs, redirección y automatización.
 - El monitoreo continuo `--monitor` mantiene salida tradicional: la vista interactiva para monitoreo en vivo aún no está implementada.
 
 **Nota:** traceroute IPv4 usa sondas ICMP nativas, mientras el ping estándar todavía usa el comando `ping` con verificación estricta del Echo Reply. Antes de publicar, validar la API ICMP de Windows y los permisos de sockets en Linux/macOS.
