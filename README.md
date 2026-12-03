@@ -1,6 +1,6 @@
 # pesping v1.3.1
 
-**Stable release v1.3.1.**
+**v1.3.1 source available on GitHub; PyPI publication pending.**
 
 Simple network diagnostics for engineers: concurrent ICMP scan, availability monitoring, native IPv4 ICMP traceroute with tabulate-style tables, JSON and Excel exports.
 
@@ -47,12 +47,8 @@ Traceroute displays `HOP | IP | RTT 1 | RTT 2 | RTT 3 | STATUS` and a familiar s
 
 All example addresses belong to RFC 5737 documentation ranges. Do not scan systems without authorization.
 
-## Interactive plain console UI
+## Plain console output
 
-When a **finite** scan or traceroute completes in an interactive terminal, pesping displays a table with expandable `PING SCAN SUMMARY` / `TRACEROUTE SUMMARY` and optional `DETAILED STATISTICS` (`-a`). Click or use the keyboard to expand/collapse; press `q` to quit. Supported in PowerShell and the VS Code integrated terminal when attached to a real TTY.
+pesping prints a simple `tabulate` table and a fixed, ASCII-bordered `PING SCAN SUMMARY` or `TRACEROUTE SUMMARY` after the results. There are **no popups, TUI controls, collapsible widgets, or terminal UI dependencies**. Use `-a` for expanded scan columns. `--monitor` prints each cycle as ordinary console output, suitable for PowerShell, VS Code, and logs.
 
-- ``: force the interactive results UI.
-- ``: print traditional `tabulate` output and `rich.Panel`/ASCII summaries for scripting and logs.
-- Continuous `--monitor` still uses classic output; an interactive live monitoring view is not included yet.
-
-**Note:** IPv4 traceroute sends native ICMP probes. Standard ping still invokes the OS `ping` command and checks for a valid Echo Reply. Validate Windows ICMP APIs and Linux/macOS raw socket permissions before publishing.
+**Note:** IPv4 traceroute uses native ICMP probes. Standard ping still invokes the OS `ping` command with strict Echo Reply validation. Windows traceroute and Linux/macOS raw-socket permissions require environment-specific testing.
