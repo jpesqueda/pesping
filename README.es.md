@@ -1,6 +1,6 @@
-# pesping v1.3.0rc1
+# pesping v1.3.0
 
-**Versión preliminar disponible en GitHub. No está publicada en PyPI.**
+**Versión estable v1.3.0.**
 
 Herramienta de diagnóstico para ingenieros de redes: ping concurrente, monitoreo de disponibilidad, traceroute ICMP nativo IPv4, tablas sencillas con `tabulate`, reportes JSON y Excel.
 
