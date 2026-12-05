@@ -114,3 +114,31 @@ def test_traceroute_plain_output_and_summary(capsys):
     assert 'TRACEROUTE SUMMARY' in text
     assert 'HOP' in text
     assert traces[0]['status'] == 'REACHED'
+
+def test_color_status_on_interactive_console(monkeypatch):
+    import os
+    from colorama import Fore, Style
+    conf = pesping.parse_args(['-h', '192.0.2.10'])
+    target = pesping.Target('SW-LAB', '192.0.2.10')
+    fake = pesping.Stats(state='DOWN', sent=4, last=pesping.Probe(False, '192.0.2.10'))
+    monkeypatch.setattr(pesping, '_color_enabled', lambda: True)
+    output = pesping.display_rows([target], {target.address: fake}, conf)
+    assert Fore.RED + 'DOWN' + Style.RESET_ALL in output
+
+
+def test_color_disabled_for_redirected_output(monkeypatch):
+    conf = pesping.parse_args(['-h', '192.0.2.10'])
+    target = pesping.Target('SW-LAB', '192.0.2.10')
+    fake = pesping.Stats(state='UP', sent=4, received=4, last=pesping.Probe(True, '192.0.2.10'))
+    monkeypatch.setattr(pesping, '_color_enabled', lambda: False)
+    output = pesping.display_rows([target], {target.address: fake}, conf)
+    assert 'UP' in output and '\\x1b[' not in output
+
+
+def test_summary_colors_and_alignment(monkeypatch, capsys):
+    from colorama import Fore
+    monkeypatch.setattr(pesping, '_color_enabled', lambda: True)
+    pesping.print_summary('PING SCAN SUMMARY', [('Devices', '3'), ('UP', '1'), ('DOWN', '2')])
+    out = capsys.readouterr().out
+    assert Fore.GREEN + '1' in out and Fore.RED + '2' in out
+    assert 'PING SCAN SUMMARY' in out
