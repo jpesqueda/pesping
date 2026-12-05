@@ -28,12 +28,30 @@ import sys
 import time
 from typing import Optional
 
-__version__ = '1.3.1'
+__version__ = '1.3.2'
 
 try:
     from tabulate import tabulate
 except ImportError:
     tabulate = None
+
+from colorama import Fore, Style, just_fix_windows_console
+
+
+def _color_enabled() -> bool:
+    """Use ANSI colors only for interactive terminals unless NO_COLOR is set."""
+    return sys.stdout.isatty() and 'NO_COLOR' not in os.environ
+
+
+def _status_colored(status: str, enabled: bool) -> str:
+    """Decorate the status text without changing the underlying status value."""
+    if not enabled:
+        return status
+    color = {'UP': Fore.GREEN, 'DOWN': Fore.RED, 'DEGRADED': Fore.YELLOW,
+             'REACHED': Fore.GREEN, 'UNREACHABLE': Fore.RED,
+             'INCOMPLETE': Fore.YELLOW, 'TIMEOUT': Fore.YELLOW,
+             'MAX_HOPS': Fore.YELLOW}.get(status)
+    return f'{color}{status}{Style.RESET_ALL}' if color else status
 
 
 @dataclass
@@ -317,9 +335,15 @@ def _table_data(targets: list[Target], states: dict[str, Stats], args: argparse.
 
 
 def display_rows(targets: list[Target], states: dict[str, Stats], args: argparse.Namespace, monitor: bool = False):
-    """Build a simple tabulate table for network engineers."""
+    """Build a plain tabulate table, highlighting UP / DOWN / DEGRADED on a TTY."""
     columns, data = _table_data(targets, states, args, monitor)
-    values = [row for row, _ in data]
+    status_column = columns.index('STATUS')
+    enabled = _color_enabled()
+    values = []
+    for row, _ in data:
+        displayed = list(row)
+        displayed[status_column] = _status_colored(displayed[status_column], enabled)
+        values.append(displayed)
     if tabulate:
         return tabulate(values, headers=columns, tablefmt='simple', disable_numparse=True)
     return '\n'.join([' | '.join(columns)] + [' | '.join(row) for row in values])
@@ -332,6 +356,7 @@ def format_duration(seconds: float) -> str:
 
 def print_table(targets: list[Target], states: dict[str, Stats], args: argparse.Namespace, monitor=False) -> None:
     """Display scan results without a heavy TUI dependency."""
+    just_fix_windows_console()
     print(f'\nPESPING v{__version__} - {"NETWORK MONITOR" if monitor else "SCAN RESULTS"}')
     print(display_rows(targets, states, args, monitor))
 
@@ -454,15 +479,24 @@ def summary_text(lines: list[tuple[str, str]]) -> str:
 
 
 def print_summary(title: str, lines: list[tuple[str, str]]) -> None:
-    """Print a bordered, static console summary without a TUI."""
-    rows = [f'{name:<17}: {value}' for name, value in lines]
-    width = max(46, len(title) + 4, *(len(row) + 4 for row in rows))
+    """Print a static ASCII summary, highlighting status counts on terminals."""
+    just_fix_windows_console()
+    enabled = _color_enabled()
+    rows = []
+    for name, value in lines:
+        color = {'UP': Fore.GREEN, 'DOWN': Fore.RED, 'DEGRADED': Fore.YELLOW,
+                 'REACHED': Fore.GREEN, 'UNREACHABLE': Fore.RED,
+                 'INCOMPLETE': Fore.YELLOW}.get(name)
+        plain = f'{name:<17}: {value}'
+        colored = f'{name:<17}: {color}{value}{Style.RESET_ALL}' if color and enabled else plain
+        rows.append((plain, colored))
+    width = max(46, len(title) + 4, *(len(row) + 4 for row, _ in rows))
     print()
     print('+' + '-' * (width - 2) + '+')
     print('| ' + title.center(width - 4) + ' |')
     print('+' + '-' * (width - 2) + '+')
-    for row in rows:
-        print('| ' + row.ljust(width - 4) + ' |')
+    for plain, colored in rows:
+        print('| ' + colored + ' ' * (width - 4 - len(plain)) + ' |')
     print('+' + '-' * (width - 2) + '+')
 
 
