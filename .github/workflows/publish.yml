@@ -1,6 +1,9 @@
 name: Publish to PyPI
 
 on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
   release:
     types: [published]
 
@@ -9,25 +12,85 @@ permissions:
 
 jobs:
   build:
+    if: >-
+      github.event_name == 'release' ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.event == 'push')
     runs-on: ubuntu-latest
+    outputs:
+      should_publish: ${{ steps.version.outputs.should_publish }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.event.release.tag_name }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Check version, source commit and PyPI
+        id: version
+        env:
+          GH_EVENT: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import pathlib
+          import subprocess
+          import tomllib
+          import urllib.error
+          import urllib.request
+
+          version = tomllib.loads(pathlib.Path('pyproject.toml').read_text(encoding='utf-8'))['project']['version']
+          if os.environ['GH_EVENT'] == 'release':
+              if os.environ['RELEASE_TAG'] != 'v' + version:
+                  raise SystemExit(f'Release tag mismatch: v{version} expected')
+          else:
+              current_sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
+              url = f"https://api.github.com/repos/{os.environ['GITHUB_REPOSITORY']}/commits/main"
+              req = urllib.request.Request(
+                  url, headers={'Authorization': 'Bearer ' + os.environ['GITHUB_TOKEN'],
+                                'Accept': 'application/vnd.github+json'})
+              with urllib.request.urlopen(req, timeout=20) as response:
+                  latest_sha = json.load(response)['sha']
+              if current_sha != latest_sha:
+                  print(f'Skipping superseded commit {current_sha}; latest is {latest_sha}')
+                  raise SystemExit(0)
+
+          url = f'https://pypi.org/pypi/pesping/{version}/json'
+          try:
+              with urllib.request.urlopen(url, timeout=20):
+                  print(f'pesping {version} already exists on PyPI; skip')
+                  raise SystemExit(0)
+          except urllib.error.HTTPError as exc:
+              if exc.code != 404:
+                  raise
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              output.write('should_publish=true\n')
+          print(f'Publishing new version pesping {version}')
+          PY
       - name: Install build tools
+        if: steps.version.outputs.should_publish == 'true'
         run: python -m pip install --upgrade build twine
       - name: Build distributions
+        if: steps.version.outputs.should_publish == 'true'
         run: python -m build
       - name: Validate metadata
+        if: steps.version.outputs.should_publish == 'true'
         run: python -m twine check dist/*
       - uses: actions/upload-artifact@v4
+        if: steps.version.outputs.should_publish == 'true'
         with:
           name: python-distributions
           path: dist/
 
   publish:
     needs: build
+    if: needs.build.outputs.should_publish == 'true'
     runs-on: ubuntu-latest
     environment:
       name: pypi
