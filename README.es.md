@@ -1,6 +1,6 @@
-# pesping v1.3.1
+# pesping v1.3.2
 
-**Código v1.3.1 disponible en GitHub; publicación en PyPI pendiente.**
+**Versión para consola tradicional con estados coloreados mediante colorama.**
 
 Herramienta de diagnóstico para ingenieros de redes: ping concurrente, monitoreo de disponibilidad, traceroute ICMP nativo IPv4, tablas sencillas con `tabulate`, reportes JSON y Excel.
 
@@ -49,6 +49,6 @@ Todas las IPs de ejemplo están reservadas para documentación (RFC 5737). Reali
 
 ## Salida normal de consola
 
-pesping muestra los resultados en una tabla sencilla con `tabulate` y termina con un bloque fijo `PING SCAN SUMMARY` o `TRACEROUTE SUMMARY` delimitado por bordes ASCII. **No hay ventanas, interfaz interactiva ni secciones desplegables.** Utiliza `-a` para mostrar más columnas. `--monitor` imprime cada ciclo en la consola sin borrar la pantalla, ideal para PowerShell, VS Code y logs.
+pesping muestra los resultados en una tabla sencilla con `tabulate` y termina con un bloque fijo `PING SCAN SUMMARY` o `TRACEROUTE SUMMARY` delimitado por bordes ASCII. **No hay ventanas, interfaz interactiva ni secciones desplegables.** UP se muestra verde, DOWN rojo y DEGRADED amarillo en una terminal interactiva. Usa `NO_COLOR=1` para desactivar los colores; la salida redirigida permanece sin códigos ANSI. Utiliza `-a` para mostrar más columnas. `--monitor` imprime cada ciclo en la consola sin borrar la pantalla, ideal para PowerShell, VS Code y logs.
 
 **Nota:** traceroute IPv4 utiliza sondas ICMP nativas. El ping normal todavía utiliza el comando `ping` del sistema con validación estricta de Echo Reply. Es necesario realizar pruebas específicas de traceroute en Windows y de permisos de sockets en Linux/macOS.
