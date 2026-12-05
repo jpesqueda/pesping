@@ -1,6 +1,6 @@
-# pesping v1.3.1
+# pesping v1.3.2
 
-**v1.3.1 source available on GitHub; PyPI publication pending.**
+**Stable console-only release with colorama status colors.**
 
 Simple network diagnostics for engineers: concurrent ICMP scan, availability monitoring, native IPv4 ICMP traceroute with tabulate-style tables, JSON and Excel exports.
 
@@ -49,6 +49,6 @@ All example addresses belong to RFC 5737 documentation ranges. Do not scan syste
 
 ## Plain console output
 
-pesping prints a simple `tabulate` table and a fixed, ASCII-bordered `PING SCAN SUMMARY` or `TRACEROUTE SUMMARY` after the results. There are **no popups, TUI controls, collapsible widgets, or terminal UI dependencies**. Use `-a` for expanded scan columns. `--monitor` prints each cycle as ordinary console output, suitable for PowerShell, VS Code, and logs.
+pesping prints a simple `tabulate` table and a fixed, ASCII-bordered `PING SCAN SUMMARY` or `TRACEROUTE SUMMARY` after the results. There are **no popups, TUI controls, or collapsible widgets**. UP appears green, DOWN red and DEGRADED yellow in interactive terminals. Set `NO_COLOR=1` to disable colors; redirected output remains plain. Use `-a` for expanded scan columns. `--monitor` prints each cycle as ordinary console output, suitable for PowerShell, VS Code, and logs.
 
 **Note:** IPv4 traceroute uses native ICMP probes. Standard ping still invokes the OS `ping` command with strict Echo Reply validation. Windows traceroute and Linux/macOS raw-socket permissions require environment-specific testing.
